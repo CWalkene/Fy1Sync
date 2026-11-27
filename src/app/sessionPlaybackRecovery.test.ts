@@ -481,4 +481,67 @@ describe('staged live official recovery pipeline', () => {
     await tick()
     expect(h.session.isOfficialRecoveryReadyForSync()).toBe(true)
   })
+
+  it('does not trigger auto-sync when commentary smooth catch-up aborts early due to starvation', async () => {
+    const h = await liveHarness()
+    h.session.setAutoSyncEnabled(true)
+    const runSpy = vi.spyOn(h.session.autoSync, 'run')
+    const vC = h.session.engine.element('commentary')
+
+    for (let i = 0; i < 6; i++) await h.step(0.5, 0)
+    await h.step(0.5, 0.5)
+    await h.step(0.5, 0.5)
+    await tick()
+
+    expect(vC.playbackRate).toBe(1.25)
+    expect(h.session.flush().playbackRecovery).toMatchObject({ kind: 'stall', phase: 'catching-up', role: 'commentary' })
+
+    // Starve commentary buffer during smooth catch-up so it exits with completed=false.
+    Object.defineProperty(vC, 'buffered', {
+      configurable: true,
+      value: { length: 1, start: () => 0, end: () => vC.currentTime + 0.05 },
+    })
+    await vi.advanceTimersByTimeAsync(100)
+    await tick()
+
+    expect(vC.playbackRate).toBe(1)
+    expect(runSpy).not.toHaveBeenCalled()
+    expect(h.session.flush().playbackRecovery).toEqual({ kind: 'stall', driftSeconds: 3, role: 'commentary' })
+  })
+
+  it('strips catching-up phase when cancelLiveCatchup interrupts recovery catch-up', async () => {
+    const h = await liveHarness()
+    const vO = h.session.engine.element('official')
+
+    for (let i = 0; i < 4; i++) await h.step(0, 0.5)
+    await h.step(0.5, 0.5)
+    await h.step(0.5, 0.5)
+    await tick()
+
+    expect(vO.playbackRate).toBe(1.25)
+    expect(h.session.flush().playbackRecovery?.phase).toBe('catching-up')
+
+    h.session.cancelLiveCatchup()
+    expect(vO.playbackRate).toBe(1)
+    expect(h.session.flush().playbackRecovery).toEqual({ kind: 'stall', driftSeconds: 2 })
+  })
+
+  it('aborts main official gain catch-up if commentary pauses mid-recovery', async () => {
+    const h = await liveHarness()
+    const vO = h.session.engine.element('official')
+    const vC = h.session.engine.element('commentary')
+
+    for (let i = 0; i < 4; i++) await h.step(0, 0.5)
+    await h.step(0.5, 0.5)
+    await h.step(0.5, 0.5)
+    await tick()
+
+    expect(vO.playbackRate).toBe(1.25)
+    Object.defineProperty(vC, 'paused', { configurable: true, value: true })
+    await vi.advanceTimersByTimeAsync(100)
+    await tick()
+
+    expect(vO.playbackRate).toBe(1)
+    expect(h.session.flush().playbackRecovery).toEqual({ kind: 'stall', driftSeconds: 2 })
+  })
 })

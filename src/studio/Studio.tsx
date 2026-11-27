@@ -182,12 +182,14 @@ function StudioView({ settingsAt, setSettingsAt }: {
   const officialRevision = session.sourceRevision('official')
   const officialHealth = assessOfficialHealth(snapshot)
   const officialUnhealthy = isOfficialUnhealthy(officialHealth)
+  const officialRecoveryPending = snapshot.playbackRecovery !== null && snapshot.playbackRecovery.role !== 'commentary'
   const officialAutoSyncRunning = snapshot.autoSync.phase !== 'idle' && snapshot.autoSync.phase !== 'done' && snapshot.autoSync.phase !== 'failed'
 
   const enterOfficialFallback = useCallback(() => {
     if (session.snapshot.mainRole !== 'official' || session.snapshot.media.official.status === 'empty') return
     const health = assessOfficialHealth(session.snapshot)
-    const needsSync = isOfficialUnhealthy(health) || session.snapshot.playbackRecovery !== null
+    const recovery = session.snapshot.playbackRecovery
+    const needsSync = isOfficialUnhealthy(health) || (recovery !== null && recovery.role !== 'commentary')
     fallbackSyncRun.current++
     fallbackSyncOwned.current = false
     fallbackActivated.current = false
@@ -218,12 +220,12 @@ function StudioView({ settingsAt, setSettingsAt }: {
       session.setMainRole('official')
       return
     }
-    if (mainRole === 'official' && (officialUnhealthy || snapshot.playbackRecovery !== null)) {
+    if (mainRole === 'official' && (officialUnhealthy || officialRecoveryPending)) {
       enterOfficialFallback()
       return
     }
     session.swapRoles()
-  }, [camera, enterOfficialFallback, mainRole, officialFallback, officialUnhealthy, otherRole, session, setRolePreviewHidden, snapshot.playbackRecovery])
+  }, [camera, enterOfficialFallback, mainRole, officialFallback, officialRecoveryPending, officialUnhealthy, otherRole, session, setRolePreviewHidden])
 
   useEffect(() => {
     if (!officialFallback) return
@@ -268,7 +270,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
       }
       return
     }
-    if (officialFallback.mode === 'fallback' && officialFallback.phase === 'watching' && snapshot.playbackRecovery !== null) {
+    if (officialFallback.mode === 'fallback' && officialFallback.phase === 'watching' && officialRecoveryPending) {
       session.beginOfficialFallbackRecovery()
       setOfficialFallback((prev) => (prev ? { ...prev, phase: 'waiting', syncAttempted: false } : null))
       return
@@ -305,7 +307,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
       && snapshot.autoSync.ready
       && snapshot.playing
       && !officialAutoSyncRunning
-      && !session.offsetBusy
+      && !snapshot.offsetBusy
     ) {
       const runId = ++fallbackSyncRun.current
       const mode = officialFallback.mode
@@ -345,6 +347,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
     officialAutoSyncRunning,
     officialFallback,
     officialHealth,
+    officialRecoveryPending,
     officialRevision,
     officialUnhealthy,
     session,
@@ -353,12 +356,14 @@ function StudioView({ settingsAt, setSettingsAt }: {
     snapshot.autoSync.ready,
     snapshot.media.commentary.status,
     snapshot.media.official.status,
+    snapshot.offsetBusy,
     snapshot.playbackRecovery,
     snapshot.playing,
   ])
 
+  const officialRecoveryPhase = snapshot.playbackRecovery?.role !== 'commentary' ? snapshot.playbackRecovery?.phase : undefined
   const previewStatusBadge = officialFallback && otherRole === 'official'
-    ? fallbackPreviewBadge(officialFallback.phase, officialHealth, officialFallback.mode, snapshot.playbackRecovery?.phase)
+    ? fallbackPreviewBadge(officialFallback.phase, officialHealth, officialFallback.mode, officialRecoveryPhase)
     : null
   const mainCommercialBreak = isCommercialBreakActive({
     platform: mainMedia.descriptor?.platform,

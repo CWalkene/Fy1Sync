@@ -30,7 +30,7 @@ export interface PlaybackProgressResult {
   state: PlaybackProgressState
   started: SourceRole[]
   ended: SourceRole[]
-  recovery: { driftSeconds: number; roles: SourceRole[] } | null
+  recovery: { driftSeconds: number; signedDriftSeconds: number; roles: SourceRole[] } | null
 }
 
 const STALL_WINDOW_MS = 1500
@@ -111,10 +111,11 @@ export function observePlaybackProgress(
     const since = state.episode.stableSince
     if (since !== null && sample.at - since >= RECOVERY_WINDOW_MS) {
       const start = state.episode.baseline
-      const driftSeconds = Math.abs((sample.official.currentTime - start.official.currentTime)
-        - (sample.commentary.currentTime - start.commentary.currentTime))
+      const signedDriftSeconds = (sample.official.currentTime - start.official.currentTime)
+        - (sample.commentary.currentTime - start.commentary.currentTime)
+      const driftSeconds = Math.abs(signedDriftSeconds)
       const roles = SOURCE_ROLES.filter(role => state.episode!.stalledRoles[role])
-      if (driftSeconds >= MIN_DRIFT_SECONDS) result.recovery = { driftSeconds, roles }
+      if (driftSeconds >= MIN_DRIFT_SECONDS) result.recovery = { driftSeconds, signedDriftSeconds, roles }
       state.episode = null
     }
   }

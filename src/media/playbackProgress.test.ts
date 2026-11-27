@@ -43,7 +43,11 @@ describe('playback progress', () => {
       h.step()
       expect(h.events()).toEqual([])
       h.step()
-      expect(h.events()).toEqual([{ driftSeconds: duration, roles: [role] }])
+      expect(h.events()).toEqual([{
+        driftSeconds: duration,
+        signedDriftSeconds: role === 'official' ? -duration : duration,
+        roles: [role],
+      }])
       expect(h.results.flatMap(result => result.ended)).toEqual([role])
       for (let index = 0; index < 8; index++) h.step()
       expect(h.events()).toHaveLength(1)
@@ -65,7 +69,7 @@ describe('playback progress', () => {
     for (let index = 0; index < 6; index++) h.step(0.5, 0)
     expect(h.results.flatMap(result => result.ended)).toEqual(['official'])
     h.step(); h.step()
-    expect(h.events()).toEqual([{ driftSeconds: 3, roles: ['official', 'commentary'] }])
+    expect(h.events()).toEqual([{ driftSeconds: 3, signedDriftSeconds: 3, roles: ['official', 'commentary'] }])
     expect(h.results.flatMap(result => result.ended)).toEqual(['official', 'commentary'])
   })
 
@@ -135,7 +139,7 @@ describe('playback progress', () => {
     h.step()
     expect(h.events()).toEqual([])
     h.step()
-    expect(h.events()).toEqual([{ driftSeconds: 2, roles: ['official'] }])
+    expect(h.events()).toEqual([{ driftSeconds: 2, signedDriftSeconds: -2, roles: ['official'] }])
   })
 
   it('does not mutate prior state or keep references to mutable inputs', () => {

@@ -22,8 +22,7 @@ function useSides(): Side[] {
   const needsLoginStatus = SOURCE_ROLES.some((role) =>
     snapshot.media[role].descriptor?.sourceQualities?.some((option) => option.requiresLogin))
   const loginStatus = useLoginStatus(needsLoginStatus)
-  const order: SourceRole[] = [snapshot.mainRole, ...SOURCE_ROLES.filter((role) => role !== snapshot.mainRole)]
-  return order.flatMap((role): Side[] => {
+  return SOURCE_ROLES.flatMap((role): Side[] => {
     const state = snapshot.media[role]
     if (state.status === 'empty') return []
     const sourced = state.descriptor?.sourceQualities ?? []
@@ -72,7 +71,7 @@ function useSides(): Side[] {
   })
 }
 
-/** One button per loaded side, main picture first, each opening only its own levels. */
+/** One button per loaded side in fixed role order (official, commentary), each opening only its own levels. */
 export function QualityMenu(): React.ReactNode {
   const { mainRole } = useSessionSnapshot()
   const sides = useSides()

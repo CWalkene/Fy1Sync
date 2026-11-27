@@ -548,22 +548,6 @@ export class Session {
     this.proxyInstabilityAt[role] = recent
     if (recent.length < PROXY_INSTABILITY_THRESHOLD) return
 
-    const qualities = descriptor.sourceQualities ?? []
-    const currentOption = qualities.find(option => option.id === descriptor.sourceQuality)
-    const currentHeight = currentOption?.height ?? this.engine.element(role).videoHeight
-    if (currentHeight > 1080) {
-      // Quality floor is strictly 1080p; never auto-downgrade to 720p or lower.
-      const target1080 = qualities
-        .filter(option => option.height === 1080 && option.id !== descriptor.sourceQuality)
-        .sort((a, b) => Number(!b.adaptive) - Number(!a.adaptive) || (b.fps ?? 0) - (a.fps ?? 0))[0]
-      if (target1080) {
-        this.proxyInstabilityAt[role] = []
-        this.notice('warn', `当前代理连接不稳，已自动切换至 ${target1080.label} 以保持流畅`)
-        void this.changeSourceQuality(role, target1080.id)
-        return
-      }
-    }
-
     const sourceKey = `${descriptor.platform}:${descriptor.sourceChannel ?? descriptor.input}`
     if (this.dismissedHuyaPrompts.has(sourceKey) || this.queriedHuyaPrompts.has(sourceKey)
       || this.huyaFallbackPromptValue?.sourceKey === sourceKey) return

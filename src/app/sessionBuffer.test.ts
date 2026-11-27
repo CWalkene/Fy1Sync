@@ -131,30 +131,11 @@ describe('adaptive buffer notices', () => {
     expect(session!.engine.getState().official.status).not.toBe('error')
   })
 
-  it('enforces a 1080p downgrade floor on proxy instability and prompts for Huya official stream when 1080p still lags', async () => {
+  it('keeps the selected quality above 1080p on proxy instability and prompts for Huya official stream instead', async () => {
     let clock = 1_000
     let receive!: (state: BufferState) => void
     vi.spyOn(apiClient, 'subscribeBuffer').mockImplementation(listener => { receive = listener; return () => {} })
-    const switchQuality = vi.spyOn(apiClient, 'switchQuality').mockResolvedValue({
-      ok: true,
-      value: {
-        ok: true,
-        stream: {
-          platform: 'youtube',
-          kind: 'progressive',
-          url: 'app://app/buffer/session/official/next/index.m3u8',
-          label: 'YouTube 直播',
-          channel: 'abcdefghijk',
-          requiresProxy: false,
-          quality: '301',
-          qualities: [
-            { id: '308', label: '1440p60', adaptive: true, height: 1440, fps: 60 },
-            { id: '301', label: '1080p60', height: 1080, fps: 60 },
-            { id: '298', label: '720p60', height: 720, fps: 60 },
-          ],
-        },
-      },
-    })
+    const switchQuality = vi.spyOn(apiClient, 'switchQuality')
     const feature = vi.spyOn(apiClient, 'feature').mockImplementation((async (method: string) => {
       if (method === 'findHuyaOfficialStream') {
         return {
@@ -189,26 +170,13 @@ describe('adaptive buffer notices', () => {
       ],
     })
 
-    // Two instability transitions on 1440p -> steps down to 1080p60, never 720p60.
+    // Two instability transitions on 1440p -> never auto-downgrade to 1080p; prompt for Huya instead.
     receive({ role: 'official', state: 'ready', seconds: 10 })
     clock += 5_000
     receive({ role: 'official', state: 'reconnecting', seconds: 8 })
     receive({ role: 'official', state: 'ready', seconds: 12 })
     clock += 5_000
     receive({ role: 'official', state: 'stalled', seconds: 10 })
-    await vi.waitFor(() => expect(switchQuality).toHaveBeenCalledExactlyOnceWith('official', '301'))
-    expect(feature).not.toHaveBeenCalledWith('findHuyaOfficialStream', expect.anything())
-
-    // Wait for quality switch to settle at 1080p60, then lag twice more -> never drops to 720p60; prompts for Huya!
-    await vi.waitFor(() => expect(session!.flush().qualityBusy.official).toBe(false))
-    expect(session.flush().media.official.descriptor?.sourceQuality).toBe('301')
-
-    receive({ role: 'official', state: 'ready', seconds: 10 })
-    clock += 5_000
-    receive({ role: 'official', state: 'reconnecting', seconds: 8 })
-    receive({ role: 'official', state: 'ready', seconds: 12 })
-    clock += 5_000
-    receive({ role: 'official', state: 'reconnecting', seconds: 8 })
 
     await vi.waitFor(() => expect(session!.flush().huyaFallbackPrompt).toMatchObject({
       role: 'official',
@@ -216,7 +184,9 @@ describe('adaptive buffer notices', () => {
       nickname: '完美世界电竞频道一',
       url: 'https://www.huya.com/825801',
     }))
-    expect(switchQuality).toHaveBeenCalledTimes(1)
+    expect(switchQuality).not.toHaveBeenCalled()
+    expect(session.flush().media.official.descriptor?.sourceQuality).toBe('308')
+    expect(feature).toHaveBeenCalledWith('findHuyaOfficialStream', expect.objectContaining({ platform: 'youtube' }))
 
     // Dismissing hides the prompt and suppresses repeat queries for the same broadcast.
     session.dismissHuyaFallbackPrompt()
@@ -226,5 +196,6 @@ describe('adaptive buffer notices', () => {
     clock += 5_000
     receive({ role: 'official', state: 'reconnecting', seconds: 8 })
     expect(session.flush().huyaFallbackPrompt).toBeNull()
+    expect(switchQuality).not.toHaveBeenCalled()
   })
 })

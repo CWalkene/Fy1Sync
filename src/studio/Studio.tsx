@@ -107,7 +107,13 @@ function StudioView({ settingsAt, setSettingsAt }: {
     setSettingsAt({ section: section ?? remembered<SettingsSection>('settings:section') ?? 'general', ...(account ? { account } : {}) }), [])
   const [tuning, setTuning] = useState(false)
   const [framing, setFraming] = useState(false)
-  const [previewHidden, setPreviewHidden] = useState(false)
+  const [previewHiddenByRole, setPreviewHiddenByRole] = useState<Record<SourceRole, boolean>>({
+    official: false,
+    commentary: true,
+  })
+  const setRolePreviewHidden = useCallback((role: SourceRole, hidden: boolean) => {
+    setPreviewHiddenByRole((prev) => (prev[role] === hidden ? prev : { ...prev, [role]: hidden }))
+  }, [])
   const [officialFallback, setOfficialFallback] = useState<OfficialFallbackState | null>(null)
   const fallbackSyncRun = useRef(0)
   const fallbackSyncOwned = useRef(false)
@@ -164,6 +170,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
   const otherRole: SourceRole = mainRole === 'official' ? 'commentary' : 'official'
   const mainMedia = snapshot.media[mainRole]
   const otherMedia = snapshot.media[otherRole]
+  const previewHidden = previewHiddenByRole[otherRole]
   const officialHealth = assessOfficialHealth(snapshot)
   const officialUnhealthy = isOfficialUnhealthy(officialHealth)
   const officialAutoSyncRunning = snapshot.autoSync.phase !== 'idle' && snapshot.autoSync.phase !== 'done' && snapshot.autoSync.phase !== 'failed'
@@ -177,20 +184,20 @@ function StudioView({ settingsAt, setSettingsAt }: {
     fallbackActivated.current = false
     setOfficialFallback({
       phase: needsSync ? 'waiting' : 'watching',
-      restorePreviewHidden: previewHidden,
+      restoreOfficialPreviewHidden: previewHiddenByRole.official,
       restoreCamera: Boolean(camera.config?.enabled),
       syncAttempted: false,
     })
-    setPreviewHidden(false)
+    setRolePreviewHidden('official', false)
     session.setMainRole('commentary')
-  }, [camera.config?.enabled, previewHidden, session])
+  }, [camera.config?.enabled, previewHiddenByRole.official, session, setRolePreviewHidden])
 
   const handlePreviewSwap = useCallback(() => {
     if (officialFallback && mainRole === 'commentary' && otherRole === 'official') {
       fallbackSyncRun.current++
       fallbackSyncOwned.current = false
       fallbackActivated.current = false
-      setPreviewHidden(officialFallback.restorePreviewHidden)
+      setRolePreviewHidden('official', officialFallback.restoreOfficialPreviewHidden)
       if (officialFallback.restoreCamera && camera.config && !camera.config.enabled) {
         camera.setEnabled(true)
       }
@@ -199,7 +206,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
       return
     }
     session.swapRoles()
-  }, [camera, mainRole, officialFallback, otherRole, session])
+  }, [camera, mainRole, officialFallback, otherRole, session, setRolePreviewHidden])
 
   useEffect(() => {
     if (!officialFallback) return
@@ -416,10 +423,10 @@ function StudioView({ settingsAt, setSettingsAt }: {
               {SOURCE_ROLES.map((role) => (
                 <SourceChip key={role} role={role}
                   onSchedule={role === 'official' ? () => setScheduleFrom('source') : undefined}
-                  onShowPreview={previewHidden && role === otherRole && snapshot.media[role].status !== 'empty'
-                    ? () => setPreviewHidden(false) : null}
+                  onShowPreview={role === 'official' && previewHiddenByRole.official && role === otherRole && snapshot.media[role].status !== 'empty'
+                    ? () => setRolePreviewHidden('official', false) : null}
                   previewToggle={role === otherRole && snapshot.media[role].status !== 'empty'
-                    ? { visible: !previewHidden, onChange: (visible) => setPreviewHidden(!visible) } : null} />
+                    ? { visible: !previewHiddenByRole[role], onChange: (visible) => setRolePreviewHidden(role, !visible) } : null} />
               ))}
               <button type="button" className="icon-btn glass small"
                 {...popoverTrigger(ADD_STREAM_POPOVER, addingStream, () => setAddingStream((open) => !open))}
@@ -478,7 +485,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
                   commercialBreak={otherCommercialBreak}
                   statusBadge={previewStatusBadge}
                   onSwap={handlePreviewSwap}
-                  onHide={() => setPreviewHidden(true)}
+                  onHide={() => setRolePreviewHidden(otherRole, true)}
                 />
               ) : (
                 // The other element still needs a parent while hidden, or it would be detached.

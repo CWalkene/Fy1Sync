@@ -355,7 +355,7 @@ describe('the studio', () => {
     expect(roles).toEqual(['commentary', 'official'])
   })
 
-  it('offers a hidden preview beside its source chip until restored or removed', async () => {
+  it('hides commentary preview by default while keeping its panel toggle and official topbar restore button', async () => {
     const session = makeSession()
     for (const role of ['official', 'commentary'] as const) {
       await session.loadSource(role, { kind: 'test', url: `/test-sources/${role}.mp4`, input: role, label: role, loop: true, viaProxy: false, platform: 'test' })
@@ -366,28 +366,46 @@ describe('the studio', () => {
 
     const hidePreview = { name: '隐藏小画面' }
     const showPreview = { name: '显示小画面' }
-    const source = screen.getByRole('button', { name: /^解说：/ })
+    const commentaryChip = screen.getByRole('button', { name: /^解说：/ })
+    // Commentary preview stays hidden by default without cluttering the top bar.
+    expect(screen.queryByRole('button', hidePreview)).not.toBeInTheDocument()
     expect(screen.queryByRole('button', showPreview)).not.toBeInTheDocument()
+
+    // Manual toggle inside the commentary source panel can still reveal and hide it.
+    fireEvent.click(commentaryChip)
+    const commentaryPanel = screen.getByRole('dialog', { name: '解说片源' })
+    const commentarySwitch = within(commentaryPanel).getByRole('switch', showPreview)
+    expect(commentarySwitch).not.toBeChecked()
+    fireEvent.click(commentarySwitch)
+    expect(screen.getByRole('button', { name: '将解说切换为主画面' })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', hidePreview))
+    expect(screen.queryByRole('button', hidePreview)).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', showPreview)).not.toBeInTheDocument()
+
+    // When commentary is the main screen, official preview shows by default and offers top-bar restore when hidden.
+    await act(async () => session.setMainRole('commentary'))
+    const officialChip = screen.getByRole('button', { name: /^画面：/ })
+    expect(screen.getByRole('button', { name: '将画面切换为主画面' })).toBeVisible()
 
     fireEvent.click(screen.getByRole('button', hidePreview))
     expect(screen.queryByRole('button', hidePreview)).not.toBeInTheDocument()
     const restore = screen.getByRole('button', showPreview)
     expect(restore).toBeVisible()
     expect(restore).toHaveAttribute('title', '显示小画面')
-    expect(source.nextElementSibling).toBe(restore)
+    expect(officialChip.nextElementSibling).toBe(restore)
 
     fireEvent.click(restore)
-    expect(screen.getByRole('button', { name: '将解说切换为主画面' })).toBeVisible()
+    expect(screen.getByRole('button', { name: '将画面切换为主画面' })).toBeVisible()
     expect(screen.queryByRole('button', showPreview)).not.toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', hidePreview))
-    fireEvent.click(source)
-    expect(source).toHaveAttribute('aria-expanded', 'true')
+    fireEvent.click(officialChip)
+    expect(officialChip).toHaveAttribute('aria-expanded', 'true')
     expect(screen.getByRole('button', showPreview)).toBeVisible()
 
-    const panel = screen.getByRole('dialog', { name: '解说片源' })
-    fireEvent.click(within(panel).getByRole('button', { name: '移除' }))
-    await waitFor(() => expect(source).toHaveAttribute('data-status', 'empty'))
+    const officialPanel = screen.getByRole('dialog', { name: '画面片源' })
+    fireEvent.click(within(officialPanel).getByRole('button', { name: '移除' }))
+    await waitFor(() => expect(officialChip).toHaveAttribute('data-status', 'empty'))
     expect(screen.queryByRole('button', showPreview)).not.toBeInTheDocument()
   })
 

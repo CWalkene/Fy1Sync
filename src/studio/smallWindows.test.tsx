@@ -282,6 +282,18 @@ describe('secondary preview (.pip) drag, 8-way resize, persistence, and concise 
     await new Promise((r) => setTimeout(r, 0))
 
     const primary = container.querySelector('.streams-primary')!
+    // Commentary preview is hidden by default and can be revealed manually from its source panel.
+    expect(container.querySelector('.pip')).toBeNull()
+    expect(screen.queryByRole('button', { name: '显示小画面' })).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: /^解说：/ }))
+    const sourceDialog = screen.getByRole('dialog', { name: '解说片源' })
+    const previewSwitch = within(sourceDialog).getByRole('switch', { name: '显示小画面' })
+    expect(previewSwitch).not.toBeChecked()
+    expect(sourceDialog.textContent).not.toContain('保留声音')
+    fireEvent.click(previewSwitch)
+    expect(previewSwitch).toBeChecked()
+
     const pip = container.querySelector<HTMLElement>('.pip')!
     mockRect(primary, { left: 0, top: 0, width: 1000, height: 600 })
     mockRect(pip, { left: 760, top: 380, width: 220, height: 124 })
@@ -320,15 +332,16 @@ describe('secondary preview (.pip) drag, 8-way resize, persistence, and concise 
     expect(savedAfterResize.width).toBeGreaterThan(savedAfterMove!.width + 0.05)
     expect(localStorage.getItem(PREVIEW_WINDOW_STORAGE_KEY)).toBeTruthy()
 
-    // SourcePanel offers concise "显示小画面" switch without "保留声音" subtext.
-    fireEvent.click(screen.getByRole('button', { name: /^解说：/ }))
-    const sourceDialog = screen.getByRole('dialog', { name: '解说片源' })
-    const previewSwitch = within(sourceDialog).getByRole('switch', { name: '显示小画面' })
-    expect(previewSwitch).toBeChecked()
-    expect(sourceDialog.textContent).not.toContain('保留声音')
-    fireEvent.click(previewSwitch)
+    // Toggle off and on again from SourcePanel.
+    const currentDialog = screen.queryByRole('dialog', { name: '解说片源' }) ?? (() => {
+      fireEvent.click(screen.getByRole('button', { name: /^解说：/ }))
+      return screen.getByRole('dialog', { name: '解说片源' })
+    })()
+    const currentSwitch = within(currentDialog).getByRole('switch', { name: '显示小画面' })
+    expect(currentSwitch).toBeChecked()
+    fireEvent.click(currentSwitch)
     expect(container.querySelector('.pip')).toBeNull()
-    fireEvent.click(previewSwitch)
+    fireEvent.click(currentSwitch)
     expect(container.querySelector('.pip')).not.toBeNull()
 
     unmount()
@@ -390,8 +403,7 @@ describe('secondary preview (.pip) drag, 8-way resize, persistence, and concise 
     )
     await new Promise((r) => setTimeout(r, 0))
 
-    // Typical setup: hide the full commentary preview and rely on the streamer camera overlay.
-    fireEvent.click(screen.getByRole('button', { name: '隐藏小画面' }))
+    // Default setup: commentary preview is hidden while relying on the streamer camera overlay.
     expect(container.querySelector('.pip')).toBeNull()
 
     const overlay = await waitFor(() => {

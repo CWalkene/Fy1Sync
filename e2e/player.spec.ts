@@ -563,6 +563,18 @@ test.describe('片源画质和摄像头入口', () => {
     expect(afterHandoff.x - beforeHandoff.x).toBeGreaterThan(60)
     expect(afterHandoff.y - beforeHandoff.y).toBeGreaterThan(40)
 
+    // Commentary preview stays hidden by default; enable it via the source panel switch.
+    await revealOverlay(page)
+    await expect(page.locator('.pip')).toHaveCount(0)
+    await page.locator('.chip[data-role="commentary"]').click()
+    const sourcePanel = page.getByRole('dialog', { name: '解说片源', exact: true })
+    const previewSwitch = sourcePanel.getByRole('switch', { name: '显示小画面', exact: true })
+    await expect(previewSwitch).not.toBeChecked()
+    await expect(sourcePanel).not.toContainText('保留声音')
+    await previewSwitch.click()
+    await expect(previewSwitch).toBeChecked()
+    await page.keyboard.press('Escape')
+
     // Secondary preview (.pip): concise tooltip, drag without swapping, 8-way resize, and reload persistence.
     await revealOverlay(page)
     const pip = page.locator('.pip')
@@ -587,18 +599,14 @@ test.describe('片源画质和摄像头入口', () => {
     const pipSized = (await pip.boundingBox())!
     expect(pipSized.width).toBeGreaterThan(pipMoved.width + 35)
 
-    // Source panel offers concise "显示小画面" switch without extra notes.
-    await revealOverlay(page)
-    await page.locator('.chip[data-role="commentary"]').click()
-    const sourcePanel = page.getByRole('dialog', { name: '解说片源', exact: true })
-    await expect(sourcePanel.getByRole('switch', { name: '显示小画面', exact: true })).toBeChecked()
-    await expect(sourcePanel).not.toContainText('保留声音')
-    await page.keyboard.press('Escape')
-
     await page.reload()
     await expect(page.locator('.studio')).toBeVisible()
     await loadBothFixtures(page)
     await connectDanmaku(page)
+    await revealOverlay(page)
+    await page.locator('.chip[data-role="commentary"]').click()
+    await page.getByRole('dialog', { name: '解说片源', exact: true }).getByRole('switch', { name: '显示小画面', exact: true }).click()
+    await page.keyboard.press('Escape')
     const pipRestored = (await page.locator('.pip').boundingBox())!
     expect(Math.abs(pipRestored.x - pipSized.x)).toBeLessThan(5)
     expect(Math.abs(pipRestored.width - pipSized.width)).toBeLessThan(5)

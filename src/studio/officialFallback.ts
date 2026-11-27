@@ -6,8 +6,8 @@ export type OfficialFallbackPhase = 'watching' | 'waiting' | 'syncing' | 'synced
 
 export interface OfficialFallbackState {
   phase: OfficialFallbackPhase
-  /** Commentary preview visibility before switching, restored when returning to official. */
-  restorePreviewHidden: boolean
+  /** Official preview visibility before switching, restored when returning to official. */
+  restoreOfficialPreviewHidden: boolean
   /** Streamer camera overlay enabled state before switching. */
   restoreCamera: boolean
   /** Prevents repeated automatic sync loops for the same recovery cycle. */

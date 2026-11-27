@@ -3,9 +3,9 @@ import { Sheet, Icon } from '../kit'
 import { useSession } from '../../app/SessionContext'
 import { EMPTY_DIRECT_DRAFT, hasDirectOptions, parseDirectDraft, type DirectStreamDraft } from '../../core/directStream'
 import { parseSourceInput } from '../../core/mediaSources'
-import { PLATFORM_LABEL, ROLE_LABEL, useSourceLoader, type RoomPlatform } from '../sources'
-import { addSavedRoom, refreshSavedRooms, removeSavedRoom, useSavedRoomsState, type SavedRoom } from '../savedRooms'
-import type { PlatformId, SourceRole } from '../../core/types'
+import { PLATFORM_LABEL, useSourceLoader, type RoomPlatform } from '../sources'
+import { addSavedRoom, refreshSavedRooms, removeSavedRoom, reorderSavedRooms, useSavedRoomsState, type SavedRoom } from '../savedRooms'
+import type { PlatformId } from '../../core/types'
 import { savedRoomInput } from '../../core/savedRoomIdentity'
 import { DirectStreamFields } from '../DirectStreamFields'
 import { ReadError } from '../ReadError'
@@ -59,11 +59,12 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
   const [filter, setFilter] = useState('all')
   const [platform, setPlatform] = useState<FavoritePlatform>('douyu')
   const [input, setInput] = useState('')
-  const [role, setRole] = useState<SourceRole>('official')
   const [directDraft, setDirectDraft] = useState<DirectStreamDraft>({ ...EMPTY_DIRECT_DRAFT })
   const [directOpen, setDirectOpen] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [working, setWorking] = useState<Set<string>>(new Set())
+  const [draggingId, setDraggingId] = useState<string | null>(null)
+  const [dropTarget, setDropTarget] = useState<{ id: string; position: 'before' | 'after' } | null>(null)
   const run = async (key: string, operation: () => Promise<string | null>): Promise<void> => {
     setWorking(previous => new Set(previous).add(key))
     setError(null)
@@ -71,13 +72,15 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
     catch { setError('操作失败，请稍后重试') }
     finally { setWorking(previous => { const next = new Set(previous); next.delete(key); return next }) }
   }
-  const watch = async (room: SavedRoom, target: SourceRole): Promise<void> => {
-    const source = savedRoomInput(room.platform, room.metadata?.url ?? room.input)
+  const watch = async (room: SavedRoom): Promise<void> => {
+    // Only YouTube prefers the collected channel URL so a saved video ID opens the channel's current live stream.
+    const preferred = room.platform === 'youtube' ? (room.metadata?.url ?? room.input) : room.input
+    const source = savedRoomInput(room.platform, preferred)
     const directOptions = room.platform === 'direct'
       ? { ...(room.label ? { label: room.label } : {}), ...(room.headers ? { headers: room.headers } : {}) }
       : undefined
     const ok = await loader.loadInput(
-      target,
+      'commentary',
       source,
       ['douyu', 'bilibili', 'huya', 'douyin'].includes(room.platform) ? room.platform as RoomPlatform : undefined,
       ...(hasDirectOptions(directOptions) ? [directOptions] : []),
@@ -90,12 +93,35 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
     }
   }
   const search = query.trim().toLocaleLowerCase()
+  const isFiltered = filter !== 'all' || search !== ''
   const filtered = (rooms ?? []).filter(room => (filter === 'all' || room.platform === filter)
     && [room.label, room.input, room.metadata?.nickname, room.metadata?.title, room.metadata?.roomId].some(value => value?.toLocaleLowerCase().includes(search)))
+  const showReorder = (rooms?.length ?? 0) > 1
+  const canReorder = !isFiltered && showReorder && working.size === 0
+  const commitOrder = (nextIds: string[]): void => {
+    if (!rooms || nextIds.every((id, index) => id === rooms[index]?.id)) return
+    void run('reorder', () => reorderSavedRooms(nextIds))
+  }
+  const moveBy = (index: number, delta: -1 | 1): void => {
+    if (!rooms || !canReorder) return
+    const target = index + delta
+    if (target < 0 || target >= rooms.length) return
+    const nextIds = rooms.map(item => item.id)
+    ;[nextIds[index], nextIds[target]] = [nextIds[target]!, nextIds[index]!]
+    commitOrder(nextIds)
+  }
+  const moveDragged = (sourceId: string, targetId: string, position: 'before' | 'after'): void => {
+    if (!rooms || !canReorder || sourceId === targetId) return
+    const without = rooms.map(item => item.id).filter(id => id !== sourceId)
+    const targetIndex = without.indexOf(targetId)
+    if (targetIndex < 0) return
+    const insertAt = position === 'after' ? targetIndex + 1 : targetIndex
+    commitOrder([...without.slice(0, insertAt), sourceId, ...without.slice(insertAt)])
+  }
 
-  return <Sheet title="收藏直播间" onClose={onClose} wide>
+  return <Sheet title="解说收藏" onClose={onClose} wide>
     <div className="favorites-body">
-      <form className="favorites-add" aria-label="收藏新直播间" onSubmit={event => {
+      <form className="favorites-add" aria-label="收藏新解说直播间" onSubmit={event => {
         event.preventDefault()
         void run('add', async () => {
           const trimmed = input.trim()
@@ -109,7 +135,6 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
             const fallbackLabel = parsedSource.ok ? parsedSource.label : trimmed.slice(0, 100)
             const label = (parsedDirect.options?.label ?? fallbackLabel).slice(0, 100)
             const problem = await addSavedRoom({
-              role,
               platform,
               input: trimmed,
               label,
@@ -122,7 +147,7 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
             }
             return problem
           }
-          const problem = await addSavedRoom({ role, platform, input: trimmed, label: trimmed.slice(0, 100) })
+          const problem = await addSavedRoom({ platform, input: trimmed, label: trimmed.slice(0, 100) })
           if (!problem) setInput('')
           return problem
         })
@@ -132,10 +157,7 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
         </select></label>
         <label className="favorites-input">{platform === 'direct' ? '直播流地址' : '直播间'}<input aria-label="收藏直播间链接或房间号" value={input} maxLength={platform === 'direct' ? 4096 : 500} onChange={event => setInput(event.target.value)}
           placeholder={platform === 'youtube' ? 'YouTube 频道或直播链接，视频 ID' : platform === 'direct' ? 'm3u8、flv、ts 等 HTTP/HTTPS 直播流地址' : '直播间链接或房间号'} spellCheck={false} /></label>
-        <label>默认载入<select aria-label="收藏默认载入位置" value={role} onChange={event => setRole(event.target.value as SourceRole)}>
-          <option value="official">画面</option><option value="commentary">解说</option>
-        </select></label>
-        <button type="submit" className="btn-solid" disabled={!input.trim() || working.has('add')}>{working.has('add') ? '收藏中' : '收藏房间'}</button>
+        <button type="submit" className="btn-solid" disabled={!input.trim() || working.has('add')}>{working.has('add') ? '收藏中' : '收藏解说'}</button>
         {platform === 'direct' && (
           <div className="favorites-direct">
             <DirectStreamFields
@@ -159,22 +181,65 @@ export function Favorites({ onClose }: { onClose: () => void }): React.ReactNode
       </div>
       {error && <p className="form-error" role="alert">{error}</p>}
       {loadError && <ReadError error={loadError} onRetry={retry} />}
-      {rooms === null ? (loading && <p role="status">正在读取收藏</p>) : !filtered.length ? (!loadError && !loading && <p className="favorites-empty">{rooms.length ? '没有匹配的收藏直播间' : '还没有收藏，未开播的房间也能添加'}</p>) :
-        <ul className="favorites-list" aria-label="收藏直播间列表">{filtered.map(room => <li key={room.id} className="favorite-card">
+      {rooms === null ? (loading && <p role="status">正在读取收藏</p>) : !filtered.length ? (!loadError && !loading && <p className="favorites-empty">{rooms.length ? '没有匹配的收藏直播间' : '还没有收藏解说，未开播的房间也能添加'}</p>) :
+        <ul className="favorites-list" aria-label="解说收藏列表">{filtered.map((room, index) => {
+          const isDragging = draggingId === room.id
+          const dropClass = dropTarget?.id === room.id ? `is-drop-${dropTarget.position}` : ''
+          return <li key={room.id}
+            className={`favorite-card ${canReorder ? 'is-reorderable' : ''} ${isDragging ? 'is-dragging' : ''} ${dropClass}`.trim()}
+            draggable={canReorder}
+            onDragStart={event => {
+              if (!canReorder) return
+              setDraggingId(room.id)
+              event.dataTransfer.effectAllowed = 'move'
+              event.dataTransfer.setData('text/plain', room.id)
+            }}
+            onDragOver={event => {
+              if (!canReorder || !draggingId || draggingId === room.id) return
+              event.preventDefault()
+              event.dataTransfer.dropEffect = 'move'
+              const rect = event.currentTarget.getBoundingClientRect()
+              const position = event.clientY >= rect.top + rect.height / 2 ? 'after' : 'before'
+              setDropTarget(previous => previous?.id === room.id && previous.position === position ? previous : { id: room.id, position })
+            }}
+            onDragLeave={event => {
+              if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                setDropTarget(previous => previous?.id === room.id ? null : previous)
+              }
+            }}
+            onDrop={event => {
+              event.preventDefault()
+              const sourceId = draggingId ?? event.dataTransfer.getData('text/plain')
+              const position = dropTarget?.id === room.id ? dropTarget.position : 'before'
+              setDraggingId(null)
+              setDropTarget(null)
+              if (sourceId) moveDragged(sourceId, room.id, position)
+            }}
+            onDragEnd={() => { setDraggingId(null); setDropTarget(null) }}>
           <RoomSummary room={room} showTimes={false} />
           <RoomTimes room={room} />
           {room.refreshError && <p className="favorite-warning" role="status">{room.refreshError}</p>}
-          <div className="favorite-actions"><span className="favorite-role" aria-label={`默认载入${ROLE_LABEL[room.role]}`}>{ROLE_LABEL[room.role]}</span>
+          <div className="favorite-actions">
             <div className="favorite-buttons">
+              {showReorder && <>
+                <button type="button" className="btn-quiet small" disabled={!canReorder || index === 0}
+                  title={isFiltered ? '清除筛选后可调整顺序' : '上移（也可直接拖动卡片排序）'}
+                  onClick={() => moveBy(index, -1)}>上移</button>
+                <button type="button" className="btn-quiet small" disabled={!canReorder || index === filtered.length - 1}
+                  title={isFiltered ? '清除筛选后可调整顺序' : '下移（也可直接拖动卡片排序）'}
+                  onClick={() => moveBy(index, 1)}>下移</button>
+              </>}
               {room.platform !== 'direct' && (
-                <button type="button" className="btn-quiet small" disabled={working.has(room.id) || working.has('all')} onClick={() => void run(room.id, () => refreshSavedRooms(room.id))}>{working.has(room.id) ? '处理中' : '刷新'}</button>
+                <button type="button" className="btn-quiet small" disabled={working.has(room.id) || working.has('all') || working.has('reorder')} onClick={() => void run(room.id, () => refreshSavedRooms(room.id))}>{working.has(room.id) ? '处理中' : '刷新'}</button>
               )}
-              <button type="button" className="btn-quiet small is-danger" disabled={working.has(room.id) || working.has('all')} onClick={() => void run(room.id, () => removeSavedRoom(room.id))}>取消收藏</button>
-              <button type="button" className="btn-glass small" disabled={loader.state.official.busy} onClick={() => void watch(room, 'official')}>载入画面</button>
-              <button type="button" className="btn-glass small" disabled={loader.state.commentary.busy} onClick={() => void watch(room, 'commentary')}>载入解说</button>
+              <button type="button" className="btn-quiet small is-danger" disabled={working.has(room.id) || working.has('all') || working.has('reorder')} onClick={() => void run(room.id, () => removeSavedRoom(room.id))}>取消收藏</button>
+            </div>
+            <div className="favorite-buttons">
+              <button type="button" className="btn-quiet small" disabled={loader.state.commentary.busy} onClick={() => void watch(room)}>载入解说</button>
             </div>
           </div>
-        </li>)}</ul>}
+        </li>
+        })}</ul>}
     </div>
   </Sheet>
 }

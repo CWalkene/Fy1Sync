@@ -46,7 +46,7 @@ describe('YouTube favorite metadata collection', () => {
       } } } } } })
     const f = fixture({ [WATCH_URL]: page })
     const store = new SavedRoomsStore(f.root)
-    const room = store.save({ platform: 'youtube', input: 'We5j4c4AcDg', label: 'YouTube', role: 'official' })
+    const room = store.save({ platform: 'youtube', input: 'We5j4c4AcDg', label: 'YouTube', role: 'commentary' })
     const result = await f.collect(room, AbortSignal.timeout(1000))
     expect(result).toMatchObject({ roomId: CHANNEL, url: CHANNEL_URL, nickname: '频道甲', title: '当前直播', status: 'live', lastStartedAt: NOW - 3_600_000 })
     expect(result.avatarUrl).toMatch(/^\/room-image\/[a-f0-9]{64}\.jpg$/)
@@ -71,7 +71,7 @@ describe('YouTube favorite metadata collection', () => {
       } }] } },
     }) }
     const f = fixture(pages)
-    const room = new SavedRoomsStore(f.root).save({ platform: 'youtube', input: CHANNEL_URL, label: 'YouTube', role: 'official' })
+    const room = new SavedRoomsStore(f.root).save({ platform: 'youtube', input: CHANNEL_URL, label: 'YouTube', role: 'commentary' })
     expect(await f.collect(room, AbortSignal.timeout(1000))).toMatchObject({ nickname: '频道甲', title: '当前直播', status: 'live' })
     expect(vi.mocked(safeFetch).mock.calls.map(call => call[0])).toEqual([CHANNEL_URL, streams, AVATAR])
     pages[streams] = '<html>Request verification</html>'

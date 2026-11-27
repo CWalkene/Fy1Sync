@@ -412,7 +412,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
           onKeyDown={(event) => { if (!isSilentAlignKey(event)) chrome.handlers.onKeyDown() }}>
           <header className="topbar" ref={topbar} {...chromeHover}>
             <div className="topbar-sources">
-              <button type="button" className="icon-btn glass small" aria-label="收藏直播间" title="收藏直播间" onClick={() => setFavorites(true)}><Icon name="star" /></button>
+              <button type="button" className="icon-btn glass small" aria-label="解说收藏" title="解说收藏" onClick={() => setFavorites(true)}><Icon name="star" /></button>
               {SOURCE_ROLES.map((role) => (
                 <SourceChip key={role} role={role}
                   onSchedule={role === 'official' ? () => setScheduleFrom('source') : undefined}

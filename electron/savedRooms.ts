@@ -6,7 +6,7 @@ import type { SavedRoom, SavedRoomMetadata, SaveRoomInput } from './featureContr
 import { savedRoomInput, savedRoomKey } from '../src/core/savedRoomIdentity'
 import { PrivateJsonStore } from './privateJsonStore'
 
-export interface SavedRoomsStorage { version: 1; rooms: SavedRoom[] }
+export interface SavedRoomsStorage { version: 1; ordered?: true; rooms: SavedRoom[] }
 export interface SavedRoomsOptions {
   store?: { load(): unknown; save(value: SavedRoomsStorage): void }
   now?: () => number
@@ -41,9 +41,10 @@ function fields(raw: unknown, allowed: readonly string[]): Record<string, unknow
   } catch { throw new SavedRoomsError('invalid-arguments') }
 }
 
-function content(raw: unknown): SaveRoomInput {
+function content(raw: unknown, allowLegacyRole = false): SaveRoomInput & { legacyRole: 'official' | 'commentary' } {
   const value = fields(raw, ['role', 'input', 'platform', 'label', 'headers'])
-  if ((value.role !== 'official' && value.role !== 'commentary')
+  const validRole = value.role === 'commentary' || (allowLegacyRole && value.role === 'official')
+  if (!validRole
     || typeof value.platform !== 'string' || !PLATFORMS.has(value.platform)
     || !text(value.input, value.platform === 'direct' ? 4096 : 500)
     || !text(value.label, 100)) {
@@ -69,7 +70,8 @@ function content(raw: unknown): SaveRoomInput {
     throw new SavedRoomsError('invalid-arguments')
   }
   return {
-    role: value.role,
+    role: 'commentary',
+    legacyRole: value.role as 'official' | 'commentary',
     input: value.input,
     platform: value.platform,
     label: value.label,
@@ -77,25 +79,53 @@ function content(raw: unknown): SaveRoomInput {
   }
 }
 
+function roomKeys(room: Pick<SavedRoom, 'platform' | 'input' | 'metadata'>): string[] {
+  const keys = [savedRoomKey(room.platform, room.input)]
+  if (room.metadata) {
+    const canonical = savedRoomKey(room.platform, room.metadata.url)
+    if (!keys.includes(canonical)) keys.push(canonical)
+  }
+  return keys
+}
+
+function mergeMigrated(current: { room: SavedRoom; legacyRole: 'official' | 'commentary' }, incoming: { room: SavedRoom; legacyRole: 'official' | 'commentary' }): { room: SavedRoom; legacyRole: 'official' | 'commentary' } {
+  // Prefer records that were already commentary; otherwise keep the earlier saved entry.
+  const preferIncoming = current.legacyRole !== incoming.legacyRole
+    ? incoming.legacyRole === 'commentary'
+    : incoming.room.savedAt < current.room.savedAt
+  const primary = preferIncoming ? incoming : current
+  const secondary = preferIncoming ? current : incoming
+  const primaryAt = primary.room.metadata?.collectedAt ?? -1
+  const secondaryAt = secondary.room.metadata?.collectedAt ?? -1
+  const merged: SavedRoom = { ...primary.room }
+  if (secondary.room.metadata && secondaryAt > primaryAt) {
+    merged.metadata = secondary.room.metadata
+    if (secondary.room.lastAttemptAt !== undefined) merged.lastAttemptAt = secondary.room.lastAttemptAt
+    if (secondary.room.refreshError !== undefined) merged.refreshError = secondary.room.refreshError
+  }
+  return { room: merged, legacyRole: primary.legacyRole }
+}
+
 function storedRooms(raw: unknown): SavedRoom[] {
-  const value = fields(raw, ['version', 'rooms'])
-  if (value.version !== 1 || !Array.isArray(value.rooms) || value.rooms.length > MAX_SAVED_ROOMS
+  const value = fields(raw, ['version', 'rooms', 'ordered'])
+  if (value.version !== 1 || (value.ordered !== undefined && value.ordered !== true)
+    || !Array.isArray(value.rooms) || value.rooms.length > MAX_SAVED_ROOMS
     || Object.getPrototypeOf(value.rooms) !== Array.prototype
     || Reflect.ownKeys(value.rooms).length !== value.rooms.length + 1) throw new Error()
   const ids = new Set<string>(), sources = new Set<string>()
-  const rooms: SavedRoom[] = []
+  const entries: { room: SavedRoom; legacyRole: 'official' | 'commentary' }[] = []
   for (let index = 0; index < value.rooms.length; index++) {
     const descriptor = Object.getOwnPropertyDescriptor(value.rooms, String(index))
     if (!descriptor || !('value' in descriptor)) throw new Error()
     const record = fields(descriptor.value, ['id', 'role', 'input', 'platform', 'label', 'headers', 'savedAt', 'metadata', 'lastAttemptAt', 'refreshError'])
-    const source = content({
+    const { legacyRole, ...source } = content({
       role: record.role,
       input: record.input,
       platform: record.platform,
       label: record.label,
       ...(record.headers !== undefined ? { headers: record.headers } : {}),
-    })
-    const key = JSON.stringify([source.role, source.platform, source.input])
+    }, true)
+    const key = JSON.stringify([legacyRole, source.platform, source.input])
     if (!text(record.id, 160) || ids.has(record.id) || sources.has(key)
       || typeof record.savedAt !== 'number' || !Number.isSafeInteger(record.savedAt) || record.savedAt < 0) throw new Error()
     ids.add(record.id)
@@ -110,9 +140,15 @@ function storedRooms(raw: unknown): SavedRoom[] {
       if (record.refreshError !== null && !text(record.refreshError, 300)) throw new Error()
       room.refreshError = record.refreshError as string | null
     }
-    rooms.push(room)
+    const keys = roomKeys(room)
+    const existingIndex = entries.findIndex(entry => entry.room.platform === room.platform
+      && roomKeys(entry.room).some(existingKey => keys.includes(existingKey)))
+    if (existingIndex >= 0) entries[existingIndex] = mergeMigrated(entries[existingIndex]!, { room, legacyRole })
+    else entries.push({ room, legacyRole })
   }
-  return rooms
+  const rooms = entries.map(entry => entry.room)
+  // Legacy files stored rooms in append order and sorted newest-first on read.
+  return value.ordered === true ? rooms : rooms.sort((left, right) => right.savedAt - left.savedAt)
 }
 
 /** Main-process favorites with private atomic persistence and detached public snapshots. */
@@ -136,13 +172,13 @@ export class SavedRoomsStore {
   }
 
   list(): SavedRoom[] {
-    return structuredClone(this.rooms).sort((left, right) => right.savedAt - left.savedAt)
+    return structuredClone(this.rooms)
   }
 
   save(input: unknown): SavedRoom {
-    const source = content(input)
+    const { legacyRole: _legacyRole, ...source } = content(input)
     const key = savedRoomKey(source.platform, source.input)
-    const existing = this.rooms.find(room => room.role === source.role && room.platform === source.platform
+    const existing = this.rooms.find(room => room.platform === source.platform
       && (savedRoomKey(room.platform, room.input) === key || (room.metadata && savedRoomKey(room.platform, room.metadata.url) === key)))
     if (existing) {
       const updated: SavedRoom = { ...existing, label: source.label }
@@ -157,7 +193,7 @@ export class SavedRoomsStore {
       throw new SavedRoomsError('invalid-arguments')
     }
     const room = { ...source, id, savedAt }
-    this.persist([...this.rooms, room])
+    this.persist([room, ...this.rooms])
     return { ...room }
   }
 
@@ -169,6 +205,29 @@ export class SavedRoomsStore {
     return { removed: true }
   }
 
+  reorder(input: unknown): SavedRoom[] {
+    const { ids } = fields(input, ['ids'])
+    if (!Array.isArray(ids) || Object.getPrototypeOf(ids) !== Array.prototype
+      || Reflect.ownKeys(ids).length !== ids.length + 1 || ids.length !== this.rooms.length) {
+      throw new SavedRoomsError('invalid-arguments')
+    }
+    const byId = new Map(this.rooms.map(room => [room.id, room]))
+    const seen = new Set<string>()
+    const next: SavedRoom[] = []
+    for (let index = 0; index < ids.length; index++) {
+      const descriptor = Object.getOwnPropertyDescriptor(ids, String(index))
+      if (!descriptor || !('value' in descriptor) || !text(descriptor.value, 160) || seen.has(descriptor.value)) {
+        throw new SavedRoomsError('invalid-arguments')
+      }
+      const room = byId.get(descriptor.value)
+      if (!room) throw new SavedRoomsError('invalid-arguments')
+      seen.add(descriptor.value)
+      next.push(room)
+    }
+    this.persist(next)
+    return this.list()
+  }
+
   /** A failed attempt never replaces the last successful metadata snapshot. */
   recordAttempt(id: string, attemptedAt: number, result: SavedRoomMetadata | string): void {
     const current = this.rooms.find(room => room.id === id)
@@ -178,7 +237,7 @@ export class SavedRoomsStore {
     if (typeof result !== 'string') {
       updated.metadata = validateMetadata(result)
       const canonical = savedRoomKey(current.platform, result.url)
-      const aliases = this.rooms.filter(room => room.role === current.role && room.platform === current.platform
+      const aliases = this.rooms.filter(room => room.platform === current.platform
         && (room.id === id || savedRoomKey(room.platform, room.metadata?.url ?? room.input) === canonical))
       if (aliases.length > 1) {
         const kept = aliases.reduce((left, right) => left.savedAt <= right.savedAt ? left : right)
@@ -191,7 +250,7 @@ export class SavedRoomsStore {
   }
 
   private persist(rooms: SavedRoom[]): void {
-    const next: SavedRoomsStorage = { version: 1, rooms: structuredClone(rooms) }
+    const next: SavedRoomsStorage = { version: 1, ordered: true, rooms: structuredClone(rooms) }
     try { this.store.save(next) } catch { throw new SavedRoomsError('storage-failed') }
     this.rooms = structuredClone(rooms)
   }

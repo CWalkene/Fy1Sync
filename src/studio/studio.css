@@ -3702,20 +3702,58 @@ body,
 
 .studio .saved-list {
   display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 240px;
+  overflow-y: auto;
 }
 
 .studio .saved-room {
-  max-width: 220px;
-  overflow: hidden;
-  padding: 4px 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
   font-size: 12px;
+  text-align: left;
+  background: rgb(255 255 255 / 6%);
+  border-radius: 8px;
+  transition: background 140ms var(--ease);
+}
+
+.studio .saved-dot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 7px;
+  border-radius: 50%;
+  background: #7b7b82;
+}
+
+.studio .saved-dot.is-live {
+  background: #4ade80;
+}
+
+.studio .saved-dot.is-offline {
+  background: #f87171;
+}
+
+.studio .saved-dot.is-replay {
+  background: #dfc487;
+}
+
+.studio .saved-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  background: rgb(255 255 255 / 6%);
-  border-radius: 12px;
-  transition: background 140ms var(--ease);
+}
+
+.studio .saved-platform {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--ash);
+  white-space: nowrap;
 }
 
 .studio .saved-room:hover:not(:disabled) {

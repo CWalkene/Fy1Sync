@@ -291,6 +291,7 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
     listSavedRooms: args => { noArgs(args); return savedRooms.list() },
     saveRoom: args => { const result = savedRooms.save(args); savedRoomsMonitor.changed(); return result },
     removeSavedRoom: args => { const result = savedRooms.remove(args); savedRoomsMonitor.changed(); return result },
+    reorderSavedRooms: args => { const result = savedRooms.reorder(args); savedRoomsMonitor.changed(); return result },
     refreshSavedRooms: args => {
       const value = args === undefined ? {} : fields(args, [], ['id'])
       const id = value.id === undefined ? undefined : string(value.id, 160)

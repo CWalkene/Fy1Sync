@@ -8,7 +8,7 @@ const { loadInput, notice } = vi.hoisted(() => ({ loadInput: vi.fn(async () => t
 vi.mock('../sources', async original => ({ ...(await original<object>()), useSourceLoader: () => ({ loadInput, state: { official: { busy: false }, commentary: { busy: false } } }) }))
 vi.mock('../../app/SessionContext', () => ({ useSession: () => ({ notice }) }))
 const NOW = Date.parse('2026-11-15T00:00:00Z')
-const initial: SavedRoom = { id: 'one', role: 'official', input: '100', platform: 'douyu', label: '原始收藏', savedAt: NOW - 1000,
+const initial: SavedRoom = { id: 'one', role: 'commentary', input: '100', platform: 'douyu', label: '原始收藏', savedAt: NOW - 1000,
   metadata: { roomId: '100', url: 'https://www.douyu.com/100', nickname: '测试主播', title: '缓存标题', avatarUrl: null, coverUrl: null,
     status: 'live', lastStartedAt: NOW - 60_000, startTimeSource: 'platform', collectedAt: NOW } }
 let rooms: SavedRoom[]
@@ -23,6 +23,11 @@ const invoke = vi.fn(async (method: string, args: unknown) => {
   if (method === 'removeSavedRoom') {
     rooms = rooms.filter(room => room.id !== (args as { id: string }).id)
     return { ok: true, value: { removed: true } }
+  }
+  if (method === 'reorderSavedRooms') {
+    const ids = (args as { ids: string[] }).ids
+    rooms = ids.map(id => rooms.find(room => room.id === id)!)
+    return { ok: true, value: structuredClone(rooms) }
   }
   return { ok: false, message: '测试不支持此接口' }
 })
@@ -75,7 +80,8 @@ describe('favorite rooms panel', () => {
   it('keeps receiving background updates while the panel is closed', async () => {
     const view = render(<Favorites onClose={() => {}} />)
     await screen.findByText('测试主播')
-    expect(screen.getByLabelText('默认载入画面').textContent).toBe('画面')
+    expect(screen.getByRole('button', { name: '载入解说' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '载入画面' })).toBeNull()
     view.unmount()
     rooms[0]!.refreshError = '更新失败，显示上次信息'
     publish()
@@ -110,19 +116,77 @@ describe('favorite rooms panel', () => {
     expect(screen.getByText('没有匹配的收藏直播间')).toBeTruthy()
   })
 
-  it('saves an offline room without loading playback and can load either target explicitly', async () => {
+  it('saves an offline commentary room without loading playback and loads into commentary', async () => {
     const onClose = vi.fn()
     render(<Favorites onClose={onClose} />)
     await screen.findByText('测试主播')
     fireEvent.change(screen.getByLabelText('收藏平台'), { target: { value: 'douyin' } })
     fireEvent.change(screen.getByLabelText('收藏直播间链接或房间号'), { target: { value: '12345' } })
-    fireEvent.click(screen.getByRole('button', { name: '收藏房间' }))
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith('saveRoom', { platform: 'douyin', input: '12345', role: 'official', label: '12345' }))
+    fireEvent.click(screen.getByRole('button', { name: '收藏解说' }))
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('saveRoom', { platform: 'douyin', input: '12345', role: 'commentary', label: '12345' }))
     expect(loadInput).not.toHaveBeenCalled()
-    const first = within(screen.getByRole('list', { name: '收藏直播间列表' })).getAllByRole('listitem')[1]!
+    const first = within(screen.getByRole('list', { name: '解说收藏列表' })).getAllByRole('listitem')[1]!
+    expect(within(first).queryByRole('button', { name: '载入画面' })).toBeNull()
     fireEvent.click(within(first).getByRole('button', { name: '载入解说' }))
     await waitFor(() => expect(loadInput).toHaveBeenCalledWith('commentary', 'https://www.douyu.com/100', 'douyu'))
     expect(onClose).toHaveBeenCalled()
+  })
+
+  it('preserves vanity room input for non-YouTube favorites while using collected channel URLs for YouTube', async () => {
+    rooms = [
+      {
+        ...initial,
+        id: 'douyu-vanity',
+        input: '6657',
+        metadata: { ...initial.metadata!, roomId: '6979222', url: 'https://www.douyu.com/6979222', nickname: '玩机器' },
+      },
+      {
+        ...initial,
+        id: 'yt-video',
+        platform: 'youtube',
+        input: 'We5j4c4AcDg',
+        metadata: { ...initial.metadata!, roomId: 'UC1234567890123456789012', url: 'https://www.youtube.com/channel/UC1234567890123456789012/live', nickname: 'YT主播' },
+      },
+    ]
+    render(<Favorites onClose={() => {}} />)
+    await screen.findByText('玩机器')
+    const items = within(screen.getByRole('list', { name: '解说收藏列表' })).getAllByRole('listitem')
+    fireEvent.click(within(items[0]!).getByRole('button', { name: '载入解说' }))
+    await waitFor(() => expect(loadInput).toHaveBeenCalledWith('commentary', 'https://www.douyu.com/6657', 'douyu'))
+    fireEvent.click(within(items[1]!).getByRole('button', { name: '载入解说' }))
+    await waitFor(() => expect(loadInput).toHaveBeenCalledWith('commentary', 'https://www.youtube.com/channel/UC1234567890123456789012/live', undefined))
+  })
+
+  it('reorders favorites with move buttons and drag-and-drop and syncs the shared room list order', async () => {
+    rooms = [
+      { ...initial, id: 'r1', input: '100', metadata: { ...initial.metadata!, nickname: '主播一' } },
+      { ...initial, id: 'r2', input: '200', metadata: { ...initial.metadata!, nickname: '主播二' } },
+      { ...initial, id: 'r3', input: '300', metadata: { ...initial.metadata!, nickname: '主播三' } },
+    ]
+    function SharedOrder(): React.ReactNode {
+      const current = useSavedRooms()
+      return <output aria-label="共享顺序">{(current ?? []).map(room => room.metadata?.nickname).join(',')}</output>
+    }
+    render(<><Favorites onClose={() => {}} /><SharedOrder /></>)
+    await screen.findByText('主播一')
+    expect(screen.getByLabelText('共享顺序')).toHaveTextContent('主播一,主播二,主播三')
+
+    const list = screen.getByRole('list', { name: '解说收藏列表' })
+    const initialItems = within(list).getAllByRole('listitem')
+    expect(within(initialItems[0]!).getByRole('button', { name: '上移' })).toBeDisabled()
+    expect(within(initialItems[2]!).getByRole('button', { name: '下移' })).toBeDisabled()
+
+    fireEvent.click(within(initialItems[1]!).getByRole('button', { name: '上移' }))
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('reorderSavedRooms', { ids: ['r2', 'r1', 'r3'] }))
+    expect(screen.getByLabelText('共享顺序')).toHaveTextContent('主播二,主播一,主播三')
+
+    const updatedItems = within(list).getAllByRole('listitem')
+    const transfer = { effectAllowed: '', dropEffect: '', setData: vi.fn(), getData: vi.fn(() => 'r3') }
+    fireEvent.dragStart(updatedItems[2]!, { dataTransfer: transfer })
+    fireEvent.dragOver(updatedItems[0]!, { clientY: 0, dataTransfer: transfer })
+    fireEvent.drop(updatedItems[0]!, { dataTransfer: transfer })
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('reorderSavedRooms', { ids: ['r3', 'r2', 'r1'] }))
+    expect(screen.getByLabelText('共享顺序')).toHaveTextContent('主播三,主播二,主播一')
   })
 
   it('does not overwrite a pushed snapshot with an older initial list response', async () => {

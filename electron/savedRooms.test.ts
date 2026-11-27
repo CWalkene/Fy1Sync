@@ -8,7 +8,7 @@ import { SavedRoomsStore, type SavedRoomsOptions, type SavedRoomsStorage } from 
 
 const runtime = path.resolve(os.tmpdir())
 const roots: string[] = []
-const source = { role: 'official' as const, input: '6657', platform: 'douyu', label: '赛事直播' }
+const source = { role: 'commentary' as const, input: '6657', platform: 'douyu', label: '赛事解说' }
 
 function fixture(options: SavedRoomsOptions = {}) {
   fs.mkdirSync(runtime, { recursive: true })
@@ -62,7 +62,7 @@ describe('saved room storage', () => {
   })
 
   it('registers all public methods in the IPC whitelist', () => {
-    expect(FEATURE_METHODS).toEqual(expect.arrayContaining(['listSavedRooms', 'saveRoom', 'removeSavedRoom']))
+    expect(FEATURE_METHODS).toEqual(expect.arrayContaining(['listSavedRooms', 'saveRoom', 'removeSavedRoom', 'reorderSavedRooms']))
   })
 
   it('persists privately, returns descending savedAt order and reloads without temporary files', () => {
@@ -75,14 +75,33 @@ describe('saved room storage', () => {
     expect(fs.readdirSync(path.dirname(f.file))).toEqual(['saved.json'])
   })
 
-  it('deduplicates by role/platform/input and updates only the label on the original record', () => {
+  it('deduplicates by platform/input, updates only the label, and rejects non-commentary saves', () => {
     const f = fixture()
     const first = f.store.save(source)
     expect(f.store.save({ ...source, label: '新名称' })).toEqual({ ...first, label: '新名称' })
-    const commentary = f.store.save({ ...source, role: 'commentary' })
-    expect(commentary.id).not.toBe(first.id)
-    expect(f.store.list()).toHaveLength(2)
-    expect(f.create().list()).toHaveLength(2)
+    expect(() => f.store.save({ ...source, role: 'official' })).toThrow('收藏信息无效')
+    expect(f.store.list()).toHaveLength(1)
+    expect(f.create().list()).toHaveLength(1)
+  })
+
+  it('migrates legacy official records on load and deduplicates overlaps while keeping fresher metadata', () => {
+    const officialMeta: SavedRoomMetadata = { roomId: '6979222', url: 'https://www.douyu.com/6979222', nickname: '玩机器', title: '解说中',
+      avatarUrl: null, coverUrl: null, status: 'live', lastStartedAt: 1000, startTimeSource: 'platform', collectedAt: 2000 }
+    const raw = {
+      version: 1,
+      rooms: [
+        { id: 'legacy-official-dup', role: 'official', platform: 'douyu', input: '6657', label: '斗鱼 6657', savedAt: 100, metadata: officialMeta, lastAttemptAt: 2000, refreshError: null },
+        { id: 'keep-commentary', role: 'commentary', platform: 'douyu', input: '6657', label: '解说 6657', savedAt: 200 },
+        { id: 'legacy-official-only', role: 'official', platform: 'douyu', input: '1234', label: '斗鱼 1234', savedAt: 150 },
+      ],
+    }
+    const save = vi.fn()
+    const f = fixture({ store: { load: () => raw, save } })
+    expect(save).not.toHaveBeenCalled()
+    expect(f.store.list()).toEqual([
+      { id: 'keep-commentary', role: 'commentary', platform: 'douyu', input: '6657', label: '解说 6657', savedAt: 200, metadata: officialMeta, lastAttemptAt: 2000, refreshError: null },
+      { id: 'legacy-official-only', role: 'commentary', platform: 'douyu', input: '1234', label: '斗鱼 1234', savedAt: 150 },
+    ])
   })
 
   it('removes a saved room and returns false for a missing id', () => {
@@ -90,6 +109,24 @@ describe('saved room storage', () => {
     expect(f.store.remove({ id: room.id })).toEqual({ removed: true })
     expect(f.store.remove({ id: room.id })).toEqual({ removed: false })
     expect(f.create().list()).toEqual([])
+  })
+
+  it('reorders saved rooms persistently, preserves order through updates, and rejects invalid permutations', () => {
+    const f = fixture()
+    const first = f.store.save({ ...source, input: '100', label: '房间一' })
+    const second = f.store.save({ ...source, input: '200', label: '房间二' })
+    const third = f.store.save({ ...source, input: '300', label: '房间三' })
+    expect(f.store.list().map(room => room.id)).toEqual([third.id, second.id, first.id])
+    const reordered = f.store.reorder({ ids: [first.id, third.id, second.id] })
+    expect(reordered.map(room => room.id)).toEqual([first.id, third.id, second.id])
+    expect(f.create().list().map(room => room.id)).toEqual([first.id, third.id, second.id])
+    f.store.save({ ...source, input: '300', label: '改名不改顺序' })
+    expect(f.create().list().map(room => room.id)).toEqual([first.id, third.id, second.id])
+    expect(() => f.store.reorder({ ids: [first.id, third.id] })).toThrow('收藏信息无效')
+    expect(() => f.store.reorder({ ids: [first.id, first.id, second.id] })).toThrow('收藏信息无效')
+    expect(() => f.store.reorder({ ids: [first.id, third.id, 'missing'] })).toThrow('收藏信息无效')
+    expect(() => f.store.reorder({ ids: [first.id, third.id, second.id], extra: true })).toThrow('收藏信息无效')
+    expect(f.store.list().map(room => room.id)).toEqual([first.id, third.id, second.id])
   })
 
   it('enforces 100 records while allowing an update at the limit', () => {

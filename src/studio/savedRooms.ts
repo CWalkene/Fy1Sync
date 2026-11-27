@@ -6,8 +6,8 @@
 
 import { useEffect, useState } from 'react'
 import { apiClient } from '../app/apiClient'
-import type { SavedRoom } from '../../electron/featureContracts'
-import type { MediaDescriptor, SourceRole } from '../core/types'
+import type { SavedRoom, SaveRoomInput } from '../../electron/featureContracts'
+import type { MediaDescriptor } from '../core/types'
 import { sourceTitle } from './sources'
 import { savedRoomKey } from '../core/savedRoomIdentity'
 import { displayError } from '../core/errorDetails'
@@ -50,10 +50,11 @@ function load(): Promise<void> {
   return pending
 }
 
-export function useSavedRoomsState(): { rooms: SavedRoom[] | null; error: string; loading: boolean; retry: () => void } {
+export function useSavedRoomsState(enabled = true): { rooms: SavedRoom[] | null; error: string; loading: boolean; retry: () => void } {
   const snapshot = () => ({ rooms, error: readError, loading })
   const [value, setValue] = useState(snapshot)
   useEffect(() => {
+    if (!enabled) return
     const listener = (): void => setValue(snapshot())
     listeners.add(listener)
     releaseEvents ??= apiClient.subscribeFeatures(event => {
@@ -64,47 +65,65 @@ export function useSavedRoomsState(): { rooms: SavedRoom[] | null; error: string
     listener()
     // Keep one subscription for the window even while every favorites panel is closed.
     return () => { listeners.delete(listener) }
-  }, [])
+  }, [enabled])
   return { ...value, retry: () => { void load() } }
 }
 
 /** The saved rooms, newest first; `null` until the first successful read. */
-export function useSavedRooms(): SavedRoom[] | null {
-  return useSavedRoomsState().rooms
+export function useSavedRooms(enabled = true): SavedRoom[] | null {
+  return useSavedRoomsState(enabled).rooms
 }
 
-export function savedFor(list: readonly SavedRoom[] | null, role: SourceRole, descriptor: MediaDescriptor | null | undefined): SavedRoom | null {
-  if (!list || !descriptor) return null
-  const key = savedRoomKey(descriptor.platform ?? '', descriptor.input)
-  return list.find(room => room.role === role && room.platform === descriptor.platform
-    && (savedRoomKey(room.platform, room.input) === key || (room.metadata && savedRoomKey(room.platform, room.metadata.url) === key))) ?? null
+export function savedFor(list: readonly SavedRoom[] | null, descriptor: MediaDescriptor | null | undefined): SavedRoom | null {
+  if (!list || !descriptor?.platform || !descriptor.input) return null
+  const keys = [savedRoomKey(descriptor.platform, descriptor.input)]
+  if (descriptor.sourceRoom) {
+    const canonical = savedRoomKey(descriptor.platform, descriptor.sourceRoom)
+    if (!keys.includes(canonical)) keys.push(canonical)
+  }
+  return list.find(room => room.platform === descriptor.platform
+    && (keys.includes(savedRoomKey(room.platform, room.input))
+      || (room.metadata && keys.includes(savedRoomKey(room.platform, room.metadata.url))))) ?? null
 }
 
-export async function saveRoom(role: SourceRole, descriptor: MediaDescriptor): Promise<string | null> {
+function upsertPublished(saved: SavedRoom): void {
+  const existing = rooms ?? []
+  const current = existing.find(room => room.id === saved.id)
+  const merged = current && (current.lastAttemptAt ?? 0) > (saved.lastAttemptAt ?? 0)
+    ? { ...current, label: saved.label, ...(saved.headers ? { headers: saved.headers } : {}) }
+    : saved
+  publish(current ? existing.map(room => room.id === saved.id ? merged : room) : [merged, ...existing])
+}
+
+export async function saveRoom(descriptor: MediaDescriptor): Promise<string | null> {
   if (!canSave(descriptor)) return '此片源不能收藏'
   const label = descriptor.platform === 'direct' && descriptor.customLabel
     ? descriptor.label
     : sourceTitle(descriptor)
   const result = await apiClient.feature('saveRoom', {
-    role,
+    role: 'commentary',
     input: descriptor.input,
     platform: descriptor.platform!,
     label,
     ...(descriptor.platform === 'direct' && descriptor.directHeaders ? { headers: descriptor.directHeaders } : {}),
   })
   if (!result.ok) return result.message
-  const current = rooms?.find(room => room.id === result.value.id)
-  publish([current && (current.lastAttemptAt ?? 0) > (result.value.lastAttemptAt ?? 0) ? { ...current, label: result.value.label, ...(result.value.headers ? { headers: result.value.headers } : {}) } : result.value,
-    ...(rooms ?? []).filter(room => room.id !== result.value.id)])
+  upsertPublished(result.value)
   return null
 }
 
-export async function addSavedRoom(input: import('../../electron/featureContracts').SaveRoomInput): Promise<string | null> {
-  const result = await apiClient.feature('saveRoom', input)
+export async function addSavedRoom(input: Omit<SaveRoomInput, 'role'>): Promise<string | null> {
+  const result = await apiClient.feature('saveRoom', { ...input, role: 'commentary' })
   if (!result.ok) return result.code === 'invalid-arguments' ? '请输入该平台的有效直播间链接或房间号' : result.message
-  const current = rooms?.find(room => room.id === result.value.id)
-  publish([current && (current.lastAttemptAt ?? 0) > (result.value.lastAttemptAt ?? 0) ? { ...current, label: result.value.label } : result.value,
-    ...(rooms ?? []).filter(room => room.id !== result.value.id)])
+  upsertPublished(result.value)
+  return null
+}
+
+export async function reorderSavedRooms(ids: string[]): Promise<string | null> {
+  const started = revision
+  const result = await apiClient.feature('reorderSavedRooms', { ids })
+  if (!result.ok) return result.message
+  if (started === revision) publish(result.value)
   return null
 }
 

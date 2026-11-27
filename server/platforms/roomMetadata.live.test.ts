@@ -24,7 +24,7 @@ describe.skipIf(!enabled)('anonymous public room metadata', () => {
     ['youtube', 'https://www.youtube.com/@PGL/live'],
     ['youtube', 'We5j4c4AcDg'],
   ])('reads %s without an account or playback', async (platform, input) => {
-    const metadata = await collect({ platform, input, id: 'test-room', savedAt: 1, role: 'official', label: '测试房间' }, AbortSignal.timeout(25_000))
+    const metadata = await collect({ platform, input, id: 'test-room', savedAt: 1, role: 'commentary', label: '测试房间' }, AbortSignal.timeout(25_000))
     console.log(JSON.stringify({ platform, nickname: metadata.nickname, status: metadata.status, lastStartedAt: metadata.lastStartedAt, hasAvatar: !!metadata.avatarUrl }))
     expect(metadata.nickname).not.toBe('')
     expect(metadata.status).not.toBe('unknown')

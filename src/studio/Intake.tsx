@@ -170,7 +170,7 @@ export function Intake({ onClose, onSchedule, onFavorites }: {
               <small>支持一键选择直播间</small>
             </button>
           )}
-          {onFavorites && <button type="button" className="intake-find intake-find-single" onClick={onFavorites}><Icon name="star" /><span>收藏夹</span></button>}
+          {onFavorites && <button type="button" className="intake-find intake-find-single" onClick={onFavorites}><Icon name="star" /><span>解说收藏</span></button>}
         </div>
 
         <p className="intake-foot">

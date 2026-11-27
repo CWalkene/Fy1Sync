@@ -231,7 +231,7 @@ describe('pure live stream loading, options, favorites, and manual danmaku', () 
     fireEvent.click(screen.getByRole('button', { name: '纯流选项' }))
     fireEvent.change(screen.getByLabelText('直链名称'), { target: { value: '副舞台 HLS' } })
     fireEvent.change(screen.getByLabelText('直链其他请求头'), { target: { value: 'Authorization: Bearer secret-fav-token' } })
-    fireEvent.click(screen.getByRole('button', { name: '收藏房间' }))
+    fireEvent.click(screen.getByRole('button', { name: '收藏解说' }))
 
     await screen.findByText('副舞台 HLS')
     expect(screen.getByText('直链片源')).toBeInTheDocument()
@@ -239,11 +239,11 @@ describe('pure live stream loading, options, favorites, and manual danmaku', () 
     expect(screen.queryByText(/secret-fav-token/)).toBeNull()
     expect(screen.queryByRole('button', { name: '刷新' })).toBeNull()
 
-    fireEvent.click(screen.getByRole('button', { name: '载入画面' }))
+    fireEvent.click(screen.getByRole('button', { name: '载入解说' }))
     await waitFor(() => expect(resolve).toHaveBeenCalledWith(
       'https://hls.example.com/2026/sub.m3u8',
       'direct',
-      'official',
+      'commentary',
       undefined,
       true,
       { label: '副舞台 HLS', headers: { Authorization: 'Bearer secret-fav-token' } },

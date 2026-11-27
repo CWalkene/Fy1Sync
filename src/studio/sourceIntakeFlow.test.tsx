@@ -10,7 +10,7 @@ import { resetSavedRooms, type SavedRoom } from './savedRooms'
 import { SourceLoaderProvider, useSourceLoader } from './sources'
 
 let session: Session
-const saved: SavedRoom = { id: 'saved', role: 'official', platform: 'huya', input: '12345', label: '测试收藏', savedAt: 0 }
+const saved: SavedRoom = { id: 'saved', role: 'commentary', platform: 'huya', input: '12345', label: '测试收藏', savedAt: 0 }
 beforeEach(() => {
   resetSavedRooms()
   vi.stubGlobal('streamSyncer', { invoke: vi.fn(async () => ({ ok: true, value: {} })) })
@@ -127,17 +127,19 @@ describe('source attachment and intake drafts', () => {
     expect(screen.queryByRole('radio', { name: '哔哩哔哩', checked: true })).toBeNull()
   })
 
-  it('fills the source panel from a failed favorite so it can be retried there', async () => {
+  it('fills the commentary source panel from a failed favorite and hides favorites on official', async () => {
     const resolve = vi.spyOn(apiClient, 'resolve').mockResolvedValue({ ok: false, code: 'test', message: '载入失败' })
-    mount(<SourceChip role="official" />)
+    mount(<><SourceChip role="official" /><SourceChip role="commentary" /></>)
     fireEvent.click(screen.getByRole('button', { name: '画面：未载入' }))
+    expect(screen.queryByRole('button', { name: /测试收藏/ })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '解说：未载入' }))
     fireEvent.click(await screen.findByRole('button', { name: /测试收藏/ }))
     await screen.findByRole('alert')
-    expect(screen.getByRole('textbox', { name: '画面链接' })).toHaveValue('12345')
+    expect(screen.getByRole('textbox', { name: '解说链接' })).toHaveValue('12345')
     expect(screen.getByRole('radio', { name: '虎牙' })).toBeChecked()
-    fireEvent.click(screen.getByRole('button', { name: '载入' }))
+    fireEvent.click(screen.getAllByRole('button', { name: '载入' }).at(-1)!)
     await waitFor(() => expect(resolve).toHaveBeenCalledTimes(2))
-    expect(resolve.mock.calls[1]?.slice(0, 3)).toEqual(['https://www.huya.com/12345', 'huya', 'official'])
+    expect(resolve.mock.calls[1]?.slice(0, 3)).toEqual(['https://www.huya.com/12345', 'huya', 'commentary'])
   })
 
   it.each(['draft', 'loading'] as const)('does not close for a first frame with the other side %s', async mode => {
@@ -165,6 +167,48 @@ describe('source attachment and intake drafts', () => {
     if (mode === 'loading') await act(async () => { fail() })
     expect(field).toHaveValue(mode === 'draft' ? direct : '12345')
     expect(close).not.toHaveBeenCalled()
+  })
+
+  it('shows the streamer nickname on the commentary chip when available from saved metadata', async () => {
+    vi.spyOn(apiClient, 'feature').mockImplementation(async (method) => ({
+      ok: true,
+      value: method === 'listSavedRooms'
+        ? [{
+            id: 'saved-6657',
+            role: 'commentary',
+            platform: 'douyu',
+            input: '6657',
+            label: '斗鱼 6657',
+            savedAt: 0,
+            metadata: {
+              roomId: '6979222',
+              url: 'https://www.douyu.com/6979222',
+              nickname: '玩机器丶Machine',
+              avatarUrl: null,
+              title: '解说中',
+              coverUrl: null,
+              status: 'live',
+              lastStartedAt: null,
+              startTimeSource: null,
+              collectedAt: 1000,
+            },
+          }]
+        : {},
+    }) as never)
+    await act(async () => {
+      await session.loadSource('commentary', {
+        kind: 'progressive',
+        url: direct,
+        input: 'https://www.douyu.com/6657',
+        sourceRoom: '6979222',
+        platform: 'douyu',
+        label: '斗鱼 6979222',
+        loop: false,
+        viaProxy: false,
+      })
+    })
+    mount(<SourceChip role="commentary" />)
+    expect(await screen.findByRole('button', { name: '解说：玩机器丶Machine' })).toBeInTheDocument()
   })
 
   it('offers no local file picker or drop instructions in either entry point', async () => {

@@ -11,7 +11,7 @@ import { apiClient } from '../app/apiClient'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { draftFromDirectOptions, EMPTY_DIRECT_DRAFT, hasDirectOptions, parseDirectDraft, type DirectStreamDraft } from '../core/directStream'
 import { isCommercialBreakActive, TWITCH_COMMERCIAL_BREAK_NOTICE } from '../core/commercialBreak'
-import type { SourceRole } from '../core/types'
+import type { PlatformId, SourceRole } from '../core/types'
 import { bufferStatusText } from '../ui/bufferStatus'
 import { DirectStreamFields } from './DirectStreamFields'
 import { Icon, Popover, Segmented, Switch, usePopover } from './kit'
@@ -19,7 +19,6 @@ import { LoginOffer, PLATFORM_LABEL, ROLE_LABEL, SourceIssue, parseDanmakuRoomIn
 import { sourceDanmakuRoom } from '../core/sourceDanmaku'
 import { danmakuRoom } from '../../server/danmaku/types'
 import { canSave, removeSavedRoom, saveRoom, savedFor, useSavedRooms, useSavedRoomsState, type SavedRoom } from './savedRooms'
-import { RoomSummary } from './favorites/Favorites'
 import { ReadError } from './ReadError'
 
 export function SourceChip({ role, onSchedule, onShowPreview = null, previewToggle = null }: {
@@ -32,10 +31,12 @@ export function SourceChip({ role, onSchedule, onShowPreview = null, previewTogg
   const snapshot = useSessionSnapshot()
   const loader = useSourceLoader()
   const panel = usePopover()
+  const savedRooms = useSavedRooms(role === 'commentary')
   const state = snapshot.media[role]
   const descriptor = state.descriptor
   const status = loader.state[role].busy ? 'loading' : state.status
-  const where = descriptor ? sourceTitle(descriptor) : '未载入'
+  const nickname = role === 'commentary' ? savedFor(savedRooms, descriptor)?.metadata?.nickname : undefined
+  const where = descriptor ? (nickname || sourceTitle(descriptor)) : '未载入'
 
   return (
     <div className="chip-wrap">
@@ -122,7 +123,7 @@ function SourcePanel({ role, onDone, onSchedule, previewToggle }: {
         />
       )}
       {directProblem && <p className="form-error" role="alert">{directProblem}</p>}
-      <SavedList role={role} onPick={(room) => {
+      {role === 'commentary' && <SavedList onPick={(room) => {
         const platform = room.platform === 'douyu' || room.platform === 'bilibili' || room.platform === 'huya' || room.platform === 'douyin' ? room.platform : undefined
         const directOptions = room.platform === 'direct'
           ? { ...(room.label ? { label: room.label } : {}), ...(room.headers ? { headers: room.headers } : {}) }
@@ -130,9 +131,9 @@ function SourcePanel({ role, onDone, onSchedule, previewToggle }: {
         setInput(room.input)
         if (platform) setRoomPlatform(platform)
         if (directOptions) setDirectDraft(draftFromDirectOptions(directOptions))
-        void loader.loadInput(role, room.input, platform, ...(hasDirectOptions(directOptions) ? [directOptions] : []))
+        void loader.loadInput('commentary', room.input, platform, ...(hasDirectOptions(directOptions) ? [directOptions] : []))
           .then((ok) => { if (ok) onDone() })
-      }} />
+      }} />}
       {role === 'official' && onSchedule && (
         <div className="row-split">
           <span className="muted">从 CS2 赛程选直播</span>
@@ -178,14 +179,16 @@ function SourcePanel({ role, onDone, onSchedule, previewToggle }: {
       {previewToggle && (
         <Switch label="显示小画面" checked={previewToggle.visible} onChange={previewToggle.onChange} />
       )}
-      <div className="row-split panel-foot">
-        <SaveButton role={role} />
-        {state.status !== 'empty' && (
-          <button type="button" className="btn-quiet small is-danger" onClick={() => { session.unloadSource(role); onDone() }}>
-            移除
-          </button>
-        )}
-      </div>
+      {(role === 'commentary' || state.status !== 'empty') && (
+        <div className="row-split panel-foot">
+          {role === 'commentary' && <SaveButton />}
+          {state.status !== 'empty' && (
+            <button type="button" className="btn-quiet small is-danger" onClick={() => { session.unloadSource(role); onDone() }}>
+              移除
+            </button>
+          )}
+        </div>
+      )}
     </div>
   )
 }
@@ -262,20 +265,21 @@ function DanmakuRoom(): React.ReactNode {
   )
 }
 
-/** Keep this side's link, or let it go; offered once the link is one that can be loaded again. */
-function SaveButton({ role }: { role: SourceRole }): React.ReactNode {
+/** Keep the commentary link, or let it go; offered once the link is one that can be loaded again. */
+function SaveButton(): React.ReactNode {
   const session = useSession()
   const snapshot = useSessionSnapshot()
   const rooms = useSavedRooms()
   const [busy, setBusy] = useState(false)
-  const descriptor = snapshot.media[role].descriptor
-  if (!canSave(descriptor) || snapshot.media[role].status === 'empty') return null
-  const saved = savedFor(rooms, role, descriptor)
+  const descriptor = snapshot.media.commentary.descriptor
+  if (!canSave(descriptor) || snapshot.media.commentary.status === 'empty') return null
+  const saved = savedFor(rooms, descriptor)
   return (
     <button type="button" className="btn-quiet small" aria-pressed={saved !== null} disabled={busy || rooms === null}
+      title={saved ? '已收藏解说' : '收藏解说'}
       onClick={() => {
         setBusy(true)
-        void (saved ? removeSavedRoom(saved.id) : saveRoom(role, descriptor)).then(problem => {
+        void (saved ? removeSavedRoom(saved.id) : saveRoom(descriptor)).then(problem => {
           if (problem) session.notice('warn', problem)
         }).catch(() => session.notice('warn', '收藏操作失败，请稍后重试')).finally(() => setBusy(false))
       }}>
@@ -284,27 +288,36 @@ function SaveButton({ role }: { role: SourceRole }): React.ReactNode {
   )
 }
 
-/** This side's saved rooms, one click to load; the one already playing is marked. */
-function SavedList({ role, onPick }: { role: SourceRole; onPick: (room: SavedRoom) => void }): React.ReactNode {
+const SAVED_STATUS_LABEL = { live: '直播中', offline: '未开播', replay: '回放中', unknown: '状态未知', direct: '直链片源' } as const
+
+/** Saved commentary rooms, one click to load; the one already playing is marked. */
+function SavedList({ onPick }: { onPick: (room: SavedRoom) => void }): React.ReactNode {
   const snapshot = useSessionSnapshot()
   const loader = useSourceLoader()
   const saved = useSavedRoomsState()
   if (saved.error) return <ReadError error={saved.error} onRetry={saved.retry} />
   if (saved.rooms === null) return <p className="muted" role="status">正在读取收藏</p>
-  const rooms = saved.rooms.filter((room) => room.role === role)
-  if (rooms.length === 0) return null
-  const current = snapshot.media[role].status === 'ready' ? snapshot.media[role].descriptor : null
+  if (saved.rooms.length === 0) return null
+  const current = snapshot.media.commentary.status === 'ready' ? snapshot.media.commentary.descriptor : null
   return (
-    <div className="saved" role="group" aria-label="收藏的直播间">
-      <span className="muted">收藏</span>
+    <div className="saved" role="group" aria-label="解说收藏的直播间">
+      <span className="muted">解说收藏</span>
       <ul className="saved-list">
-        {rooms.map((room) => {
-          const playing = current?.platform === room.platform && current?.input === room.input
+        {saved.rooms.map((room) => {
+          const playing = savedFor([room], current) !== null
+          const status = room.platform === 'direct' ? 'direct' : (room.metadata?.status ?? 'unknown')
+          const name = room.metadata?.nickname || room.label
+          const platform = PLATFORM_LABEL[room.platform as PlatformId] ?? '其他平台'
+          const tooltip = room.metadata?.title
+            ? `${name} · ${SAVED_STATUS_LABEL[status]} · ${room.metadata.title}`
+            : `${name} · ${SAVED_STATUS_LABEL[status]}`
           return (
             <li key={room.id}>
-              <button type="button" className="saved-room" disabled={playing || loader.state[role].busy}
-                aria-current={playing || undefined} onClick={() => onPick(room)}>
-                <RoomSummary room={room} />
+              <button type="button" className="saved-room" disabled={playing || loader.state.commentary.busy}
+                aria-current={playing || undefined} title={tooltip} onClick={() => onPick(room)}>
+                <span className={`saved-dot is-${status}`} aria-hidden="true" />
+                <span className="saved-name">{name}</span>
+                <span className="saved-platform">{platform}</span>
               </button>
             </li>
           )

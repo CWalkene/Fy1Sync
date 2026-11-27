@@ -221,7 +221,7 @@ describe('backend read-cache integration', () => {
 
 describe('saved-room runtime integration', () => {
   it('wires list/save/remove through the private persistent store', async () => {
-    const f = fixture(), input = { role: 'official', platform: 'douyu', input: '6657', label: '赛事直播' }
+    const f = fixture(), input = { role: 'commentary', platform: 'douyu', input: '6657', label: '赛事解说' }
     expect(await f.invoke('listSavedRooms', undefined)).toEqual([])
     const saved = await f.invoke<SavedRoom>('saveRoom', input)
     expect(saved).toMatchObject(input)
@@ -230,6 +230,10 @@ describe('saved-room runtime integration', () => {
     expect(await f.invoke('listSavedRooms', undefined)).toEqual([saved])
     expect(JSON.parse(fs.readFileSync(path.join(f.root, 'rooms', 'saved.json'), 'utf8'))).toMatchObject({ version: 1, rooms: [saved] })
     expect(await f.invoke('saveRoom', { ...input, label: '新名称' })).toEqual({ ...saved, label: '新名称' })
+    const second = await f.invoke<SavedRoom>('saveRoom', { ...input, input: '1234', label: '二号解说' })
+    expect((await f.invoke<SavedRoom[]>('reorderSavedRooms', { ids: [saved.id, second.id] })).map(room => room.id)).toEqual([saved.id, second.id])
+    expect((await f.invoke<SavedRoom[]>('listSavedRooms', undefined)).map(room => room.id)).toEqual([saved.id, second.id])
+    expect(await f.invoke('removeSavedRoom', { id: second.id })).toEqual({ removed: true })
     expect(await f.invoke('removeSavedRoom', { id: saved.id })).toEqual({ removed: true })
     expect(await f.invoke('removeSavedRoom', { id: saved.id })).toEqual({ removed: false })
     expect(await f.invoke('listSavedRooms', undefined)).toEqual([])

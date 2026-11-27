@@ -14,7 +14,7 @@ function setup() {
   let sequence = 0
   const storage = { load: () => structuredClone(raw), save: (next: SavedRoomsStorage) => { raw = structuredClone(next) } }
   const store = new SavedRoomsStore('', { store: storage, id: () => `id-${++sequence}` })
-  const room = store.save({ role: 'official', platform: 'douyu', input: '100', label: '原始收藏' })
+  const room = store.save({ role: 'commentary', platform: 'douyu', input: '100', label: '原始收藏' })
   const collect = vi.fn(async () => metadata({ collectedAt: Date.now() }))
   const changed = vi.fn()
   const monitor = new SavedRoomsMonitor({ store, collect, changed })
@@ -63,9 +63,8 @@ describe('saved room metadata lifecycle', () => {
     expect(f.store.list()[0]!.metadata).toMatchObject({ lastStartedAt: NOW + 20_000, startTimeSource: 'observed', status: 'offline' })
   })
 
-  it('joins duplicate requests across roles and enforces the manual refresh interval', async () => {
+  it('joins concurrent refresh requests and enforces the manual refresh interval', async () => {
     const f = setup()
-    f.store.save({ role: 'commentary', platform: 'douyu', input: 'https://www.douyu.com/100', label: '解说' })
     await Promise.all([f.monitor.refresh(), f.monitor.refresh()])
     expect(f.collect).toHaveBeenCalledTimes(1)
     expect(f.store.list().every(room => room.metadata?.nickname === '测试主播')).toBe(true)

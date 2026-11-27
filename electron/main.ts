@@ -779,7 +779,9 @@ async function start(): Promise<void> {
       }
     }
   } catch { console.error('签名在线更新来源无效, 将保留安装包内置界面.'); trustedOnlineUpdateSource = null }
-  const frontendUpdates = new FrontendUpdates({ userDataDir, bundledClientDir, source: trustedOnlineUpdateSource,
+  // Dev mode must serve the Vite-watched local client rather than any cached online frontend update in userData.
+  const devClient = !app.isPackaged && process.env.STREAM_SYNC_DEV === '1'
+  const frontendUpdates = new FrontendUpdates({ userDataDir, bundledClientDir, source: devClient ? null : trustedOnlineUpdateSource,
     currentAppVersion: appPackage.version, bridgeVersion: frontendBuild.bridgeVersion, bundledRevision: frontendBuild.revision })
   clientDir = frontendUpdates.beginBoot()
   const onlineUpdates = new OnlineUpdateService({ userDataDir, source: trustedOnlineUpdateSource, frontend: frontendUpdates,

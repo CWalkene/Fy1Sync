@@ -520,7 +520,13 @@ export function SourceLoaderProvider({ children, onOpenSettings }: {
       }))
       const messages = failures.filter((role): role is SourceRole => role !== null)
         .map(role => `${ROLE_LABEL[role]}：${live.current[role].problem?.message ?? session.snapshot.media[role].error?.message ?? '恢复未完成，请检查片源后重试'}`)
-      if (messages.length) setRestoreProblem(messages.join('；'))
+      if (messages.length) {
+        const joined = messages.join('；')
+        setRestoreProblem(joined)
+        if (SOURCE_ROLES.some(role => session.snapshot.media[role].status === 'ready')) {
+          session.notice('warn', joined)
+        }
+      }
       return messages.length === 0
     } finally { restoringRef.current = false; setRestoring(false) }
   }, [loadInput, patch, session])

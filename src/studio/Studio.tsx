@@ -171,6 +171,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
   const mainMedia = snapshot.media[mainRole]
   const otherMedia = snapshot.media[otherRole]
   const previewHidden = previewHiddenByRole[otherRole]
+  const officialRevision = session.sourceRevision('official')
   const officialHealth = assessOfficialHealth(snapshot)
   const officialUnhealthy = isOfficialUnhealthy(officialHealth)
   const officialAutoSyncRunning = snapshot.autoSync.phase !== 'idle' && snapshot.autoSync.phase !== 'done' && snapshot.autoSync.phase !== 'failed'
@@ -183,10 +184,12 @@ function StudioView({ settingsAt, setSettingsAt }: {
     fallbackSyncOwned.current = false
     fallbackActivated.current = false
     setOfficialFallback({
+      mode: 'fallback',
       phase: needsSync ? 'waiting' : 'watching',
       restoreOfficialPreviewHidden: previewHiddenByRole.official,
       restoreCamera: Boolean(camera.config?.enabled),
       syncAttempted: false,
+      officialRevision: session.sourceRevision('official'),
     })
     setRolePreviewHidden('official', false)
     session.setMainRole('commentary')
@@ -227,15 +230,28 @@ function StudioView({ settingsAt, setSettingsAt }: {
       return
     }
     fallbackActivated.current = true
+    if (officialFallback.mode === 'initial' && officialFallback.officialRevision !== officialRevision) {
+      fallbackSyncRun.current++
+      fallbackSyncOwned.current = false
+      setOfficialFallback((prev) => (prev ? { ...prev, phase: 'waiting', syncAttempted: false, officialRevision } : null))
+      return
+    }
     if (officialUnhealthy) {
-      if (officialFallback.phase !== 'waiting' || officialFallback.syncAttempted) {
+      // Avoid aborting an in-flight sync run due to transient seek buffering; its completion handler re-checks health.
+      if (fallbackSyncOwned.current && officialFallback.phase === 'syncing' && officialHealth !== 'error' && officialHealth !== 'reconnecting') {
+        return
+      }
+      if (
+        (officialFallback.mode === 'fallback' && (officialFallback.phase !== 'waiting' || officialFallback.syncAttempted))
+        || (officialFallback.mode === 'initial' && officialFallback.phase === 'syncing')
+      ) {
         fallbackSyncRun.current++
         fallbackSyncOwned.current = false
         setOfficialFallback((prev) => (prev ? { ...prev, phase: 'waiting', syncAttempted: false } : null))
       }
       return
     }
-    if (officialFallback.phase === 'watching' && snapshot.playbackRecovery !== null) {
+    if (officialFallback.mode === 'fallback' && officialFallback.phase === 'watching' && snapshot.playbackRecovery !== null) {
       setOfficialFallback((prev) => (prev ? { ...prev, phase: 'waiting', syncAttempted: false } : null))
       return
     }
@@ -247,6 +263,18 @@ function StudioView({ settingsAt, setSettingsAt }: {
     if (officialFallback.phase === 'syncing' && !officialAutoSyncRunning && !fallbackSyncOwned.current) {
       const result = snapshot.autoSync.lastResult
       const synced = snapshot.autoSync.phase === 'done' && Boolean(result?.applied && !result.dryRun && !result.failure)
+      if (officialFallback.mode === 'initial') {
+        if (synced) {
+          fallbackSyncRun.current++
+          fallbackSyncOwned.current = false
+          fallbackActivated.current = false
+          setOfficialFallback(null)
+          session.setMainRole('official')
+        } else {
+          setOfficialFallback((prev) => (prev ? { ...prev, phase: 'failed', syncAttempted: true } : null))
+        }
+        return
+      }
       setOfficialFallback((prev) => (prev ? { ...prev, phase: synced ? 'synced' : 'recovered', syncAttempted: true } : null))
       if (synced) session.notice('info', '官方画面已恢复并同步，点击小窗可切回')
       return
@@ -261,6 +289,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
       && !session.offsetBusy
     ) {
       const runId = ++fallbackSyncRun.current
+      const mode = officialFallback.mode
       fallbackSyncOwned.current = true
       setOfficialFallback((prev) => (prev ? { ...prev, phase: 'syncing', syncAttempted: true } : null))
       void session.syncNow({ silentSuccess: true }).then((result) => {
@@ -272,12 +301,23 @@ function StudioView({ settingsAt, setSettingsAt }: {
           return
         }
         const synced = Boolean(result.applied && !result.dryRun && !result.failure)
+        if (mode === 'initial') {
+          if (synced) {
+            fallbackActivated.current = false
+            setOfficialFallback(null)
+            session.setMainRole('official')
+            session.notice('info', '已自动对齐，已切换至画面流')
+          } else {
+            setOfficialFallback((prev) => (prev ? { ...prev, phase: 'failed', syncAttempted: true } : null))
+          }
+          return
+        }
         setOfficialFallback((prev) => (prev ? { ...prev, phase: synced ? 'synced' : 'recovered', syncAttempted: true } : null))
         if (synced) session.notice('info', '官方画面已恢复并同步，点击小窗可切回')
       }).catch(() => {
         if (fallbackSyncRun.current !== runId) return
         fallbackSyncOwned.current = false
-        setOfficialFallback((prev) => (prev ? { ...prev, phase: 'recovered', syncAttempted: true } : null))
+        setOfficialFallback((prev) => (prev ? { ...prev, phase: mode === 'initial' ? 'failed' : 'recovered', syncAttempted: true } : null))
       })
     }
   }, [
@@ -285,6 +325,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
     officialAutoSyncRunning,
     officialFallback,
     officialHealth,
+    officialRevision,
     officialUnhealthy,
     session,
     snapshot.autoSync.lastResult,
@@ -297,7 +338,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
   ])
 
   const previewStatusBadge = officialFallback && otherRole === 'official'
-    ? fallbackPreviewBadge(officialFallback.phase, officialHealth)
+    ? fallbackPreviewBadge(officialFallback.phase, officialHealth, officialFallback.mode)
     : null
   const mainCommercialBreak = isCommercialBreakActive({
     platform: mainMedia.descriptor?.platform,
@@ -344,20 +385,60 @@ function StudioView({ settingsAt, setSettingsAt }: {
 
   const closeIntake = useCallback(() => { remember('studio:entered', true); setIntake(false) }, [])
 
-  // One side alone belongs on the big screen, not in the corner over an empty picture. The
-  // swap made for that is undone once the empty side arrives; a swap the viewer made is kept.
-  const autoSwapped = useRef(false)
+  // One side alone belongs on the big screen, not in the corner over an empty picture.
+  // When commentary takes the main slot first (or becomes ready while official is still
+  // initially loading), wait for synchronization before switching mainRole back to official.
+  const autoReturnRole = useRef<SourceRole | null>(null)
+  const officialEverReady = useRef(false)
+  if (snapshot.media.official.status === 'ready') officialEverReady.current = true
+  else if (snapshot.media.official.status === 'empty') officialEverReady.current = false
   const mainStatus = snapshot.media[mainRole].status
   const otherStatus = snapshot.media[otherRole].status
   useEffect(() => {
     if (mainStatus === 'empty' && otherStatus !== 'empty') {
-      autoSwapped.current = !autoSwapped.current
-      session.swapRoles()
-    } else if (autoSwapped.current && otherStatus !== 'empty' && mainStatus !== 'empty') {
-      autoSwapped.current = false
-      session.swapRoles()
+      autoReturnRole.current = autoReturnRole.current === otherRole ? null : mainRole
+      session.setMainRole(otherRole)
+    } else if (
+      mainRole === 'official'
+      && mainStatus === 'loading'
+      && !officialEverReady.current
+      && !snapshot.qualityBusy.official
+      && otherStatus === 'ready'
+      && !officialFallback
+    ) {
+      autoReturnRole.current = null
+      fallbackSyncRun.current++
+      fallbackSyncOwned.current = false
+      fallbackActivated.current = false
+      setOfficialFallback({
+        mode: 'initial',
+        phase: 'waiting',
+        restoreOfficialPreviewHidden: previewHiddenByRole.official,
+        restoreCamera: false,
+        syncAttempted: false,
+        officialRevision: session.sourceRevision('official'),
+      })
+      session.setMainRole('commentary')
+    } else if (autoReturnRole.current !== null && otherStatus !== 'empty' && mainStatus !== 'empty') {
+      const target = autoReturnRole.current
+      autoReturnRole.current = null
+      if (target === 'official' && mainRole === 'commentary') {
+        fallbackSyncRun.current++
+        fallbackSyncOwned.current = false
+        fallbackActivated.current = true
+        setOfficialFallback((prev) => prev ?? {
+          mode: 'initial',
+          phase: 'waiting',
+          restoreOfficialPreviewHidden: previewHiddenByRole.official,
+          restoreCamera: false,
+          syncAttempted: false,
+          officialRevision: session.sourceRevision('official'),
+        })
+      } else if (target !== mainRole) {
+        session.setMainRole(target)
+      }
     }
-  }, [mainRole, mainStatus, otherStatus, session])
+  }, [mainRole, mainStatus, officialFallback, otherRole, otherStatus, previewHiddenByRole.official, session, snapshot.qualityBusy.official])
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {

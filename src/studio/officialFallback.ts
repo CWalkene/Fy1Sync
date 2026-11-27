@@ -2,16 +2,21 @@ import type { SessionSnapshot } from '../app/session'
 
 export type OfficialHealth = 'empty' | 'error' | 'reconnecting' | 'stalled' | 'loading' | 'healthy'
 
-export type OfficialFallbackPhase = 'watching' | 'waiting' | 'syncing' | 'synced' | 'recovered'
+export type OfficialFallbackMode = 'fallback' | 'initial'
+
+export type OfficialFallbackPhase = 'watching' | 'waiting' | 'syncing' | 'synced' | 'recovered' | 'failed'
 
 export interface OfficialFallbackState {
+  mode: OfficialFallbackMode
   phase: OfficialFallbackPhase
   /** Official preview visibility before switching, restored when returning to official. */
   restoreOfficialPreviewHidden: boolean
   /** Streamer camera overlay enabled state before switching. */
   restoreCamera: boolean
-  /** Prevents repeated automatic sync loops for the same recovery cycle. */
+  /** Prevents repeated automatic sync loops for the same cycle. */
   syncAttempted: boolean
+  /** Official source revision when this cycle started; a new source retriggers initial sync. */
+  officialRevision: number
 }
 
 export interface PreviewStatusBadge {
@@ -52,6 +57,7 @@ export function cameraActivateHint(health: OfficialHealth): string {
 export function fallbackPreviewBadge(
   phase: OfficialFallbackPhase,
   health: OfficialHealth,
+  mode: OfficialFallbackMode = 'fallback',
 ): PreviewStatusBadge | null {
   switch (health) {
     case 'error': return { text: '画面加载失败', tone: 'warn' }
@@ -61,11 +67,22 @@ export function fallbackPreviewBadge(
     case 'empty': return null
     case 'healthy': break
   }
+  if (mode === 'initial') {
+    switch (phase) {
+      case 'waiting': return { text: '画面已就绪，准备同步…', tone: 'busy' }
+      case 'syncing': return { text: '正在同步，完成后切换…', tone: 'busy' }
+      case 'synced': return { text: '已同步 · 切换中…', tone: 'ready' }
+      case 'failed': return { text: '同步未完成 · 点击切换', tone: 'warn' }
+      case 'recovered': return { text: '已就绪 · 点击切换', tone: 'ready' }
+      case 'watching': return { text: '点击切至画面', tone: 'idle' }
+    }
+  }
   switch (phase) {
     case 'waiting': return { text: '已恢复，准备同步…', tone: 'busy' }
     case 'syncing': return { text: '已恢复，同步中…', tone: 'busy' }
     case 'synced': return { text: '已同步 · 点击切回', tone: 'ready' }
-    case 'recovered': return { text: '已恢复 · 点击切回', tone: 'ready' }
+    case 'recovered':
+    case 'failed': return { text: '已恢复 · 点击切回', tone: 'ready' }
     case 'watching': return { text: '点击切回画面', tone: 'idle' }
   }
 }

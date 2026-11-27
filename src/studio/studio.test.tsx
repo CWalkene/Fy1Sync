@@ -625,17 +625,172 @@ describe('the studio', () => {
     expect(raw).not.toHaveBeenCalled()
   })
 
-  it('puts a lone commentary on the big screen and gives it back when the picture arrives', async () => {
+  it('syncs official against an active commentary stream before switching mainRole to official', async () => {
     const session = makeSession()
-    renderStudio(session)
+    let resolveSync!: (result: Awaited<ReturnType<Session['syncNow']>>) => void
+    const syncSpy = vi.spyOn(session, 'syncNow').mockImplementation(() => new Promise((resolve) => {
+      resolveSync = resolve
+    }))
+    const { container } = renderStudio(session)
     await flush()
+
     await act(async () => {
       await session.loadSource('commentary', { kind: 'test', url: '/test-sources/commentary.mp4', input: 'c', label: 'c', loop: true, viaProxy: false, platform: 'test' })
+      primeMediaElement(session.engine.element('commentary'))
+      await session.setPlaying(true)
+      session.flush()
     })
     await waitFor(() => expect(session.snapshot.mainRole).toBe('commentary'))
+
     await act(async () => {
       await session.loadSource('official', { kind: 'test', url: '/test-sources/official.mp4', input: 'o', label: 'o', loop: true, viaProxy: false, platform: 'test' })
+      primeMediaElement(session.engine.element('official'))
+      await session.setPlaying(true)
+      session.flush()
     })
+
+    // Official stays in the preview PiP until synchronization completes.
+    await waitFor(() => expect(syncSpy).toHaveBeenCalledTimes(1))
+    expect(syncSpy).toHaveBeenCalledWith({ silentSuccess: true })
+    expect(session.snapshot.mainRole).toBe('commentary')
+    const officialPip = container.querySelector<HTMLElement>('.pip[data-role="official"]')
+    expect(officialPip).not.toBeNull()
+    expect(within(officialPip!).getByRole('status')).toHaveTextContent('正在同步，完成后切换…')
+
+    await act(async () => {
+      resolveSync({
+        phase: 'done',
+        dryRun: false,
+        estimate: {
+          status: 'ok',
+          residualSeconds: 0.02,
+          totalOffsetSeconds: 2.5,
+          direction: 'official',
+          rewindSeconds: 2.5,
+          confidence: 0.95,
+          officialAnchorSpread: 0.01,
+          commentaryAnchorSpread: 0.01,
+          officialEvents: 4,
+          commentaryEvents: 4,
+        },
+        plan: null,
+        applied: true,
+        failure: null,
+        divergence: null,
+        samples: { official: 4, commentary: 4 },
+        jumps: { official: 0, commentary: 0 },
+        startedAt: 1,
+        finishedAt: 2,
+      })
+    })
+
+    await waitFor(() => expect(session.snapshot.mainRole).toBe('official'))
+    // After switching to official, the commentary preview PiP stays hidden by default.
+    expect(container.querySelector('.pip')).toBeNull()
+  })
+
+  it('stays on commentary when initial official sync fails and still allows manual switch via the official preview', async () => {
+    const session = makeSession()
+    const syncSpy = vi.spyOn(session, 'syncNow').mockResolvedValue({
+      phase: 'failed',
+      dryRun: false,
+      estimate: null,
+      plan: null,
+      applied: false,
+      failure: { kind: 'frame-match', message: '未找到共同画面' },
+      divergence: null,
+      samples: { official: 4, commentary: 4 },
+      jumps: { official: 0, commentary: 0 },
+      startedAt: 1,
+      finishedAt: 2,
+    })
+    const { container } = renderStudio(session)
+    await flush()
+
+    await act(async () => {
+      await session.loadSource('commentary', { kind: 'test', url: '/test-sources/commentary.mp4', input: 'c', label: 'c', loop: true, viaProxy: false, platform: 'test' })
+      primeMediaElement(session.engine.element('commentary'))
+      await session.setPlaying(true)
+      session.flush()
+    })
+    await waitFor(() => expect(session.snapshot.mainRole).toBe('commentary'))
+
+    await act(async () => {
+      await session.loadSource('official', { kind: 'test', url: '/test-sources/official.mp4', input: 'o', label: 'o', loop: true, viaProxy: false, platform: 'test' })
+      primeMediaElement(session.engine.element('official'))
+      await session.setPlaying(true)
+      session.flush()
+    })
+
+    await waitFor(() => expect(syncSpy).toHaveBeenCalledTimes(1))
+    const officialPip = await waitFor(() => {
+      const node = container.querySelector<HTMLElement>('.pip[data-role="official"]')
+      expect(node).not.toBeNull()
+      expect(within(node!).getByRole('status')).toHaveTextContent('同步未完成 · 点击切换')
+      return node!
+    })
+    expect(session.snapshot.mainRole).toBe('commentary')
+
+    fireEvent.click(within(officialPip).getByRole('button', { name: '将画面切换为主画面' }))
+    await waitFor(() => expect(session.snapshot.mainRole).toBe('official'))
+    expect(container.querySelector('.pip')).toBeNull()
+  })
+
+  it('reveals commentary and closes intake immediately when commentary becomes ready while official is still loading', async () => {
+    const session = makeSession()
+    let presentCommentary!: () => void
+    Object.defineProperty(session.engine.element('commentary'), 'requestVideoFrameCallback', {
+      configurable: true, value: (callback: () => void) => { presentCommentary = callback; return 1 },
+    })
+    const syncSpy = vi.spyOn(session, 'syncNow').mockResolvedValue({
+      phase: 'done',
+      dryRun: false,
+      estimate: {
+        status: 'ok',
+        residualSeconds: 0.01,
+        totalOffsetSeconds: 1.5,
+        direction: 'official',
+        rewindSeconds: 1.5,
+        confidence: 0.95,
+        officialAnchorSpread: 0.01,
+        commentaryAnchorSpread: 0.01,
+        officialEvents: 4,
+        commentaryEvents: 4,
+      },
+      plan: null,
+      applied: true,
+      failure: null,
+      divergence: null,
+      samples: { official: 4, commentary: 4 },
+      jumps: { official: 0, commentary: 0 },
+      startedAt: 1,
+      finishedAt: 2,
+    })
+    renderStudio(session)
+    await flush()
+    expect(screen.getByRole('dialog', { name: '添加直播间' })).toBeInTheDocument()
+
+    // Official enters loading first, while commentary finishes loading and presents a frame first.
+    await act(async () => {
+      await session.loadSource('official', { kind: 'progressive', url: 'https://example.test/official.mp4', input: 'o', label: 'o', loop: false, viaProxy: false })
+      await session.loadSource('commentary', { kind: 'progressive', url: 'https://example.test/commentary.mp4', input: 'c', label: 'c', loop: false, viaProxy: false })
+      primeMediaElement(session.engine.element('commentary'))
+      await session.setPlaying(true)
+      presentCommentary()
+      session.flush()
+    })
+
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '添加直播间' })).not.toBeInTheDocument())
+    await waitFor(() => expect(session.snapshot.mainRole).toBe('commentary'))
+    expect(syncSpy).not.toHaveBeenCalled()
+
+    // Once official finishes loading, it syncs first and then switches to main.
+    await act(async () => {
+      primeMediaElement(session.engine.element('official'))
+      await session.setPlaying(true)
+      session.flush()
+    })
+    await waitFor(() => expect(syncSpy).toHaveBeenCalledTimes(1))
     await waitFor(() => expect(session.snapshot.mainRole).toBe('official'))
   })
 

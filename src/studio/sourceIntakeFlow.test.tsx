@@ -142,19 +142,12 @@ describe('source attachment and intake drafts', () => {
     expect(resolve.mock.calls[1]?.slice(0, 3)).toEqual(['https://www.huya.com/12345', 'huya', 'commentary'])
   })
 
-  it.each(['draft', 'loading'] as const)('does not close for a first frame with the other side %s', async mode => {
+  it('does not close for a first frame while the viewer is still typing a draft for the other side', async () => {
     const close = vi.fn()
-    const { resolve, fail } = deferResolveFailure()
     mount(<Intake onClose={close} onSchedule={() => {}} />)
     const field = screen.getByRole('textbox', { name: '直播间链接' })
     fireEvent.click(screen.getByRole('radio', { name: /解说/ }))
-    fireEvent.change(field, { target: { value: mode === 'draft' ? direct : '12345' } })
-    if (mode === 'loading') {
-      fireEvent.click(screen.getByRole('radio', { name: '斗鱼' }))
-      fireEvent.click(screen.getByRole('button', { name: '添加' }))
-      expect(field).toHaveValue('')
-      expect(resolve).toHaveBeenCalled()
-    }
+    fireEvent.change(field, { target: { value: direct } })
     await act(async () => {
       await session.loadSource('official', { kind: 'progressive', url: direct, input: direct, label: '第一路', loop: false, viaProxy: false })
       const video = session.engine.element('official')
@@ -163,10 +156,31 @@ describe('source attachment and intake drafts', () => {
       video.dispatchEvent(new Event('loadeddata'))
     })
     expect(session.snapshot.media.official.firstFrame).toBe(true)
+    expect(field).toHaveValue(direct)
     expect(close).not.toHaveBeenCalled()
-    if (mode === 'loading') await act(async () => { fail() })
-    expect(field).toHaveValue(mode === 'draft' ? direct : '12345')
-    expect(close).not.toHaveBeenCalled()
+  })
+
+  it('closes as soon as one stream presents a frame even while the other side is still loading', async () => {
+    const close = vi.fn()
+    const { resolve, fail } = deferResolveFailure()
+    mount(<Intake onClose={close} onSchedule={() => {}} />)
+    const field = screen.getByRole('textbox', { name: '直播间链接' })
+    fireEvent.click(screen.getByRole('radio', { name: /解说/ }))
+    fireEvent.change(field, { target: { value: '12345' } })
+    fireEvent.click(screen.getByRole('radio', { name: '斗鱼' }))
+    fireEvent.click(screen.getByRole('button', { name: '添加' }))
+    expect(field).toHaveValue('')
+    expect(resolve).toHaveBeenCalled()
+    await act(async () => {
+      await session.loadSource('official', { kind: 'progressive', url: direct, input: direct, label: '第一路', loop: false, viaProxy: false })
+      const video = session.engine.element('official')
+      primeMediaElement(video)
+      Object.defineProperty(video, 'videoWidth', { value: 640 })
+      video.dispatchEvent(new Event('loadeddata'))
+    })
+    expect(session.snapshot.media.official.firstFrame).toBe(true)
+    await waitFor(() => expect(close).toHaveBeenCalledTimes(1))
+    await act(async () => { fail() })
   })
 
   it('shows the streamer nickname on the commentary chip when available from saved metadata', async () => {

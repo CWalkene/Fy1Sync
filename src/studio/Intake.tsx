@@ -57,9 +57,10 @@ export function Intake({ onClose, onSchedule, onFavorites }: {
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [onClose])
-  // Reveal the first picture while the other source and synchronization keep preparing.
+  // Reveal the first picture as soon as either stream presents a frame, even while the other side keeps loading.
   useEffect(() => {
-    if ((pictureVisible || restoreSucceeded) && !text.trim() && !anyBusy && pendingSubmissions === 0 && !loader.restoring) onClose()
+    if (text.trim()) return
+    if (pictureVisible || (restoreSucceeded && !anyBusy && pendingSubmissions === 0 && !loader.restoring)) onClose()
   }, [pictureVisible, restoreSucceeded, text, anyBusy, pendingSubmissions, loader.restoring, onClose])
 
   const pick = (next: SourceRole): void => {

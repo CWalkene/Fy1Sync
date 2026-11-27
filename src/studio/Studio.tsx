@@ -46,7 +46,7 @@ import { SettingsSheet, type SettingsSection, type SettingsTarget } from './Sett
 import { SourceChip } from './SourceChip'
 import { ROLE_LABEL, SourceLoaderProvider, useSourceLoader } from './sources'
 import { ADD_STREAM_POPOVER, ExtraStreams } from './streams/ExtraStreams'
-import { AutoAlign, HuyaFallbackPrompt, nudgeStepFor, PlaybackRecoveryPrompt, startAutoAlign, SyncCapsule, useNudge } from './sync'
+import { AutoAlign, HuyaFallbackPrompt, nudgeStepFor, startAutoAlign, SyncCapsule, useNudge } from './sync'
 import { useComposer } from './composer'
 import { Toasts } from './Toasts'
 import { QualityMenu } from './QualityMenu'
@@ -200,6 +200,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
       officialRevision: session.sourceRevision('official'),
     })
     setRolePreviewHidden('official', false)
+    if (needsSync) session.beginOfficialFallbackRecovery()
     session.setMainRole('commentary')
   }, [camera.config?.enabled, previewHiddenByRole.official, session, setRolePreviewHidden])
 
@@ -208,6 +209,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
       fallbackSyncRun.current++
       fallbackSyncOwned.current = false
       fallbackActivated.current = false
+      session.cancelOfficialFallbackRecovery()
       setRolePreviewHidden('official', officialFallback.restoreOfficialPreviewHidden)
       if (officialFallback.restoreCamera && camera.config && !camera.config.enabled) {
         camera.setEnabled(true)
@@ -216,8 +218,12 @@ function StudioView({ settingsAt, setSettingsAt }: {
       session.setMainRole('official')
       return
     }
+    if (mainRole === 'official' && (officialUnhealthy || snapshot.playbackRecovery !== null)) {
+      enterOfficialFallback()
+      return
+    }
     session.swapRoles()
-  }, [camera, mainRole, officialFallback, otherRole, session, setRolePreviewHidden])
+  }, [camera, enterOfficialFallback, mainRole, officialFallback, officialUnhealthy, otherRole, session, setRolePreviewHidden, snapshot.playbackRecovery])
 
   useEffect(() => {
     if (!officialFallback) return
@@ -225,6 +231,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
       fallbackSyncRun.current++
       fallbackSyncOwned.current = false
       fallbackActivated.current = false
+      session.cancelOfficialFallbackRecovery()
       setOfficialFallback(null)
       return
     }
@@ -234,6 +241,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
       fallbackSyncRun.current++
       fallbackSyncOwned.current = false
       fallbackActivated.current = false
+      session.cancelOfficialFallbackRecovery()
       setOfficialFallback(null)
       return
     }
@@ -255,11 +263,13 @@ function StudioView({ settingsAt, setSettingsAt }: {
       ) {
         fallbackSyncRun.current++
         fallbackSyncOwned.current = false
+        if (officialFallback.mode === 'fallback') session.beginOfficialFallbackRecovery()
         setOfficialFallback((prev) => (prev ? { ...prev, phase: 'waiting', syncAttempted: false } : null))
       }
       return
     }
     if (officialFallback.mode === 'fallback' && officialFallback.phase === 'watching' && snapshot.playbackRecovery !== null) {
+      session.beginOfficialFallbackRecovery()
       setOfficialFallback((prev) => (prev ? { ...prev, phase: 'waiting', syncAttempted: false } : null))
       return
     }
@@ -291,6 +301,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
       officialFallback.phase === 'waiting'
       && !officialFallback.syncAttempted
       && officialHealth === 'healthy'
+      && (officialFallback.mode !== 'fallback' || session.isOfficialRecoveryReadyForSync())
       && snapshot.autoSync.ready
       && snapshot.playing
       && !officialAutoSyncRunning
@@ -305,6 +316,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
         fallbackSyncOwned.current = false
         const currentHealth = assessOfficialHealth(session.snapshot)
         if (isOfficialUnhealthy(currentHealth)) {
+          if (mode === 'fallback') session.beginOfficialFallbackRecovery()
           setOfficialFallback((prev) => (prev ? { ...prev, phase: 'waiting', syncAttempted: false } : null))
           return
         }
@@ -346,7 +358,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
   ])
 
   const previewStatusBadge = officialFallback && otherRole === 'official'
-    ? fallbackPreviewBadge(officialFallback.phase, officialHealth, officialFallback.mode)
+    ? fallbackPreviewBadge(officialFallback.phase, officialHealth, officialFallback.mode, snapshot.playbackRecovery?.phase)
     : null
   const mainCommercialBreak = isCommercialBreakActive({
     platform: mainMedia.descriptor?.platform,
@@ -630,7 +642,6 @@ function StudioView({ settingsAt, setSettingsAt }: {
 
           <footer className="dock" ref={dock} {...chromeHover}>
             <HuyaFallbackPrompt />
-            <PlaybackRecoveryPrompt />
             <Timeline />
             <div className="dock-row" ref={dockRow} data-fold={dockFold}>
               <div className="dock-left">

@@ -16,6 +16,7 @@ export interface PlaybackProgressObservation {
 interface ProgressEpisode {
   baseline: PlaybackProgressObservation
   stableSince: number | null
+  stalledRoles: Record<SourceRole, boolean>
 }
 
 export interface PlaybackProgressState {
@@ -29,7 +30,7 @@ export interface PlaybackProgressResult {
   state: PlaybackProgressState
   started: SourceRole[]
   ended: SourceRole[]
-  recovery: { driftSeconds: number } | null
+  recovery: { driftSeconds: number; roles: SourceRole[] } | null
 }
 
 const STALL_WINDOW_MS = 1500
@@ -78,7 +79,9 @@ export function observePlaybackProgress(
     samples,
     stalled: { ...previous.stalled },
     advancingSince: { ...previous.advancingSince },
-    episode: previous.episode ? { ...previous.episode } : null,
+    episode: previous.episode
+      ? { ...previous.episode, stalledRoles: { ...previous.episode.stalledRoles } }
+      : null,
   }
   result.state = state
 
@@ -92,7 +95,8 @@ export function observePlaybackProgress(
       state.stalled[role] = true
       result.started.push(role)
       // Include the confirmation window: otherwise a short stall would lose its drift.
-      state.episode ??= { baseline, stableSince: null }
+      state.episode ??= { baseline, stableSince: null, stalledRoles: { official: false, commentary: false } }
+      state.episode.stalledRoles[role] = true
     }
     const since = state.advancingSince[role]
     if (state.stalled[role] && since !== null && sample.at - since >= RECOVERY_WINDOW_MS) {
@@ -109,7 +113,8 @@ export function observePlaybackProgress(
       const start = state.episode.baseline
       const driftSeconds = Math.abs((sample.official.currentTime - start.official.currentTime)
         - (sample.commentary.currentTime - start.commentary.currentTime))
-      if (driftSeconds >= MIN_DRIFT_SECONDS) result.recovery = { driftSeconds }
+      const roles = SOURCE_ROLES.filter(role => state.episode!.stalledRoles[role])
+      if (driftSeconds >= MIN_DRIFT_SECONDS) result.recovery = { driftSeconds, roles }
       state.episode = null
     }
   }

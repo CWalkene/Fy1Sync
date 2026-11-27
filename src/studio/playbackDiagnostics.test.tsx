@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen } from '@testing-library/react'
 import { Session, type SessionSnapshot } from '../app/session'
 import type { AutoSyncRunResult } from '../sync/autoSync'
-import { PlaybackRecoveryPrompt } from './sync'
+import { AutoAlign } from './sync'
 
 let session: Session
 let snapshot: SessionSnapshot
@@ -20,33 +20,31 @@ beforeEach(() => {
 })
 afterEach(() => { session.dispose(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks() })
 
-describe('playback recovery controls', () => {
-  it.each(['stall', 'reconnect'] as const)('shows %s evidence and uses explicit immediate sync', kind => {
+describe('playback recovery status in align menu', () => {
+  it.each(['stall', 'reconnect'] as const)('surfaces %s evidence only inside the opened align menu without a dock banner', kind => {
     snapshot.playbackRecovery = { kind, driftSeconds: kind === 'stall' ? 2 : null }
     const sync = vi.spyOn(session, 'syncNow').mockResolvedValue({} as AutoSyncRunResult)
-    render(<PlaybackRecoveryPrompt />)
+    const { container } = render(<AutoAlign />)
+    expect(container.querySelector('.prompt')).toBeNull()
+    expect(screen.queryByRole('status')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '对齐选项' }))
     expect(screen.getByRole('status')).toHaveTextContent(kind === 'stall'
-      ? '画面刚卡顿，两路可能错开了约 2.0 秒' : '重新连接后，两路可能错开了')
-    fireEvent.click(screen.getByRole('button', { name: '重新对齐' }))
+      ? '最近发生卡顿，两路可能偏差约 2.0 秒' : '最近发生重连，两路可能已有偏差')
+    fireEvent.click(screen.getByRole('button', { name: '自动对齐' }))
     expect(sync).toHaveBeenCalledTimes(1)
   })
 
-  it('does not render without a recovery prompt', () => {
-    const view = render(<PlaybackRecoveryPrompt />)
-    expect(view.container).toBeEmptyDOMElement()
+  it('shows staged recovery progress inside the opened align menu when active', () => {
+    snapshot.playbackRecovery = { kind: 'stall', driftSeconds: 2, phase: 'stabilizing' }
+    render(<AutoAlign />)
+    expect(screen.queryByRole('status')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '对齐选项' }))
+    expect(screen.getByRole('status')).toHaveTextContent('视频流已更新到最新，等待缓冲稳定…')
   })
 
-  it('waits for synchronization readiness before offering recovery', () => {
-    snapshot.playbackRecovery = { kind: 'stall', driftSeconds: 2 }
-    snapshot.autoSync.ready = false
-    render(<PlaybackRecoveryPrompt />)
-    expect(screen.getByRole('button', { name: '重新对齐' })).toBeDisabled()
-  })
-
-  it('disables recovery while alignment is running', () => {
-    snapshot.playbackRecovery = { kind: 'stall', driftSeconds: 2 }
-    vi.spyOn(session.autoSync, 'isRunning', 'get').mockReturnValue(true)
-    render(<PlaybackRecoveryPrompt />)
-    expect(screen.getByRole('button', { name: '重新对齐' })).toBeDisabled()
+  it('omits recovery status when no drift or recovery is recorded', () => {
+    render(<AutoAlign />)
+    fireEvent.click(screen.getByRole('button', { name: '对齐选项' }))
+    expect(screen.getByRole('status')).not.toHaveTextContent(/最近发生卡顿|最近发生重连/)
   })
 })

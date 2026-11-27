@@ -289,3 +289,196 @@ describe('hls renderer evidence and continuity', () => {
     expect(JSON.stringify(h.session.exportPlaybackDiagnostics())).not.toContain('secret-url')
   })
 })
+
+describe('staged live official recovery pipeline', () => {
+  async function liveHarness(options: { localBuffer?: boolean } = {}) {
+    const instances = hlsFixture()
+    const session = new Session()
+    sessions.push(session)
+    const officialUrl = options.localBuffer ? '/buffer/official/index.m3u8' : '/live/official.m3u8'
+    await session.loadSource('official', { ...source, kind: 'hls', url: officialUrl })
+    await session.loadSource('commentary', { ...source, kind: 'hls', url: '/live/commentary.m3u8' })
+    let seekableEndO = 150
+    let seekableEndC = 150
+    primeMediaElement(session.engine.element('official'), { duration: Infinity, currentTime: 120, seekableStart: 0, seekableEnd: seekableEndO })
+    primeMediaElement(session.engine.element('commentary'), { duration: Infinity, currentTime: 145, seekableStart: 0, seekableEnd: seekableEndC })
+    instances[0]!.liveSyncPosition = 144
+    instances[1]!.liveSyncPosition = 144
+    await session.setPlaying(true)
+    const step = async (officialDelta = 0.5, commentaryDelta = 0.5, edgeAdvance = 0.5, officialReadyState = 4) => {
+      seekableEndO += edgeAdvance
+      seekableEndC += edgeAdvance
+      instances[0]!.liveSyncPosition = seekableEndO - 4
+      instances[1]!.liveSyncPosition = seekableEndC - 4
+      const vO = session.engine.element('official')
+      const vC = session.engine.element('commentary')
+      primeMediaElement(vO, { duration: Infinity, currentTime: vO.currentTime + officialDelta, seekableStart: 0, seekableEnd: seekableEndO })
+      if (officialReadyState !== 4) {
+        Object.defineProperty(vO, 'readyState', { configurable: true, value: officialReadyState })
+        vO.dispatchEvent(new Event('waiting'))
+      }
+      primeMediaElement(vC, { duration: Infinity, currentTime: vC.currentTime + commentaryDelta, seekableStart: 0, seekableEnd: seekableEndC })
+      await vi.advanceTimersByTimeAsync(500)
+      session.flush()
+    }
+    await step()
+    return { session, instances, step, getSeekableEndO: () => seekableEndO }
+  }
+
+  it('catches official up to a safe live target and waits for buffer stability before fallback sync even with auto-sync off', async () => {
+    const h = await liveHarness()
+    expect(h.session.settings.autoSyncEnabled).toBe(false)
+    const seekSpy = vi.spyOn(h.session.engine, 'seek')
+
+    // Viewer switches to commentary fallback while official is lagging and stalled.
+    h.session.setMainRole('commentary')
+    h.session.beginOfficialFallbackRecovery()
+    expect(h.session.isOfficialRecoveryReadyForSync()).toBe(false)
+    expect(h.session.flush().playbackRecovery?.phase).toBe('waiting')
+
+    // Stage 1: official resumes advancing for 1s -> triggers Stage 2 catch-up seek to safe live target.
+    await h.step(0.5, 0.5)
+    await h.step(0.5, 0.5)
+    await h.step(0.5, 0.5)
+    await tick()
+    expect(seekSpy).toHaveBeenCalledTimes(1)
+    expect(seekSpy.mock.calls[0]![0]).toBe('official')
+    // Safe target stays ~4s behind live edge rather than jumping to 0-margin seekableEnd.
+    const landed = seekSpy.mock.calls[0]![1]
+    expect(h.getSeekableEndO() - landed).toBeCloseTo(4, 1)
+    expect(h.session.flush().playbackRecovery?.phase).toBe('stabilizing')
+    expect(h.session.isOfficialRecoveryReadyForSync()).toBe(false)
+
+    // Stage 3: waits 3s of continuous buffered playback before marking ready for Stage 4 sync.
+    for (let i = 0; i < 6; i++) await h.step(0.5, 0.5)
+    expect(h.session.isOfficialRecoveryReadyForSync()).toBe(false)
+    await h.step(0.5, 0.5)
+    expect(h.session.isOfficialRecoveryReadyForSync()).toBe(true)
+    expect(h.session.flush().playbackRecovery?.phase).toBe('syncing')
+  })
+
+  it('catches background official up without touching commentary when auto-sync is off outside fallback', async () => {
+    const h = await liveHarness()
+    h.session.setMainRole('commentary')
+    const seekSpy = vi.spyOn(h.session.engine, 'seek')
+    const runSpy = vi.spyOn(h.session.autoSync, 'run')
+
+    // Official stalls for 2s then resumes for 1s.
+    for (let i = 0; i < 4; i++) await h.step(0, 0.5)
+    await h.step(0.5, 0.5)
+    await h.step(0.5, 0.5)
+    await tick()
+
+    expect(seekSpy).toHaveBeenCalledTimes(1)
+    expect(seekSpy.mock.calls[0]![0]).toBe('official')
+    expect(h.session.flush().playbackRecovery?.phase).toBe('stabilizing')
+
+    // After 3s of stable playback, exposes prompt without auto-running alignment on main commentary.
+    for (let i = 0; i < 7; i++) await h.step(0.5, 0.5)
+    expect(runSpy).not.toHaveBeenCalled()
+    expect(h.session.flush().playbackRecovery).toMatchObject({ kind: 'stall' })
+    expect(h.session.flush().playbackRecovery?.phase).toBeUndefined()
+  })
+
+  it('smoothly catches up main official stream after a short stall (<= 5s) without seeking', async () => {
+    const h = await liveHarness()
+    const seekSpy = vi.spyOn(h.session.engine, 'seek')
+    const vO = h.session.engine.element('official')
+    const vC = h.session.engine.element('commentary')
+
+    // Official stalls 2s (within 5s smooth limit) while staying on main screen with auto-sync off.
+    for (let i = 0; i < 4; i++) await h.step(0, 0.5)
+    await h.step(0.5, 0.5)
+    await h.step(0.5, 0.5)
+    await tick()
+
+    expect(seekSpy).not.toHaveBeenCalled()
+    expect(vO.playbackRate).toBe(1.25)
+    expect(vC.playbackRate).toBe(1)
+    expect(h.session.flush().playbackRecovery?.phase).toBe('catching-up')
+
+    // Advance official at 1.25x relative to commentary until the 2s drift is recovered.
+    for (let i = 0; i < 16; i++) await h.step(0.625, 0.5)
+    expect(vO.playbackRate).toBe(1)
+    expect(h.session.flush().playbackRecovery).toBeNull()
+  })
+
+  it('does not move or speed up main official stream after a long stall (> 5s) when auto-sync is disabled', async () => {
+    const h = await liveHarness()
+    const seekSpy = vi.spyOn(h.session.engine, 'seek')
+    const vO = h.session.engine.element('official')
+
+    // 6s stall exceeds the 5s smooth limit: never force long speed-up or surprise seek on main official.
+    for (let i = 0; i < 12; i++) await h.step(0, 0.5)
+    await h.step(0.5, 0.5)
+    await h.step(0.5, 0.5)
+    await tick()
+
+    expect(seekSpy).not.toHaveBeenCalled()
+    expect(vO.playbackRate).toBe(1)
+    expect(h.session.flush().playbackRecovery).toMatchObject({ kind: 'stall', driftSeconds: 6 })
+    expect(h.session.flush().playbackRecovery?.phase).toBeUndefined()
+  })
+
+  it('smoothly catches up commentary after a <= 5s stall without seeking or touching official', async () => {
+    const h = await liveHarness()
+    const seekSpy = vi.spyOn(h.session.engine, 'seek')
+    const vO = h.session.engine.element('official')
+    const vC = h.session.engine.element('commentary')
+
+    // Commentary starts near safe edge (145 vs 150) and stalls 3s -> lags ~4s behind safe target (<= 5s).
+    for (let i = 0; i < 6; i++) await h.step(0.5, 0)
+    await h.step(0.5, 0.5)
+    await h.step(0.5, 0.5)
+    await tick()
+
+    expect(seekSpy).not.toHaveBeenCalled()
+    expect(vO.playbackRate).toBe(1)
+    expect(vC.playbackRate).toBe(1.25)
+    expect(h.session.flush().playbackRecovery).toMatchObject({ kind: 'stall', phase: 'catching-up', role: 'commentary' })
+  })
+
+  it('seeks commentary directly to safe live target and stabilizes when stall lag exceeds 5s', async () => {
+    const h = await liveHarness()
+    const seekSpy = vi.spyOn(h.session.engine, 'seek')
+    const vC = h.session.engine.element('commentary')
+
+    // Commentary stalls 7s -> lags > 5s behind safe live target, so skip speed-up and jump directly.
+    for (let i = 0; i < 14; i++) await h.step(0.5, 0)
+    await h.step(0.5, 0.5)
+    await h.step(0.5, 0.5)
+    await tick()
+
+    expect(seekSpy).toHaveBeenCalledTimes(1)
+    expect(seekSpy.mock.calls[0]![0]).toBe('commentary')
+    expect(vC.playbackRate).toBe(1)
+    expect(h.session.flush().playbackRecovery).toMatchObject({ kind: 'stall', phase: 'stabilizing', role: 'commentary' })
+
+    // After 3s stable buffering, falls back to ready prompt (auto-sync is off).
+    for (let i = 0; i < 7; i++) await h.step(0.5, 0.5)
+    expect(h.session.flush().playbackRecovery).toMatchObject({ kind: 'stall' })
+    expect(h.session.flush().playbackRecovery?.phase).toBeUndefined()
+  })
+
+  it('resets stabilization to waiting if official re-stalls mid-buffer wait', async () => {
+    const h = await liveHarness()
+    h.session.setMainRole('commentary')
+    h.session.beginOfficialFallbackRecovery()
+
+    await h.step(0.5, 0.5)
+    await h.step(0.5, 0.5)
+    await h.step(0.5, 0.5)
+    await tick()
+    expect(h.session.flush().playbackRecovery?.phase).toBe('stabilizing')
+
+    // Official buffers again mid-stabilization.
+    await h.step(0, 0.5, 0.5, 2)
+    expect(h.session.flush().playbackRecovery?.phase).toBe('waiting')
+    expect(h.session.isOfficialRecoveryReadyForSync()).toBe(false)
+
+    // Recovers again -> finishes stabilization and becomes ready.
+    for (let i = 0; i < 12; i++) await h.step(0.5, 0.5)
+    await tick()
+    expect(h.session.isOfficialRecoveryReadyForSync()).toBe(true)
+  })
+})

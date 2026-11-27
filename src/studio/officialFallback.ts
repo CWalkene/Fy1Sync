@@ -1,4 +1,4 @@
-import type { SessionSnapshot } from '../app/session'
+import type { PlaybackRecoveryPhase, SessionSnapshot } from '../app/session'
 
 export type OfficialHealth = 'empty' | 'error' | 'reconnecting' | 'stalled' | 'loading' | 'healthy'
 
@@ -58,6 +58,7 @@ export function fallbackPreviewBadge(
   phase: OfficialFallbackPhase,
   health: OfficialHealth,
   mode: OfficialFallbackMode = 'fallback',
+  recoveryPhase?: PlaybackRecoveryPhase,
 ): PreviewStatusBadge | null {
   switch (health) {
     case 'error': return { text: '画面加载失败', tone: 'warn' }
@@ -78,7 +79,11 @@ export function fallbackPreviewBadge(
     }
   }
   switch (phase) {
-    case 'waiting': return { text: '已恢复，准备同步…', tone: 'busy' }
+    case 'waiting':
+      if (recoveryPhase === 'catching-up') return { text: '正在追赶最新画面…', tone: 'busy' }
+      if (recoveryPhase === 'stabilizing') return { text: '等待画面缓冲稳定…', tone: 'busy' }
+      if (recoveryPhase === 'waiting') return { text: '等待画面恢复稳定…', tone: 'busy' }
+      return { text: '已恢复，准备同步…', tone: 'busy' }
     case 'syncing': return { text: '已恢复，同步中…', tone: 'busy' }
     case 'synced': return { text: '已同步 · 点击切回', tone: 'ready' }
     case 'recovered':

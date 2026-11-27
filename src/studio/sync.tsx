@@ -14,7 +14,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { shortcutTitle } from '../app/shortcuts'
-import type { Session } from '../app/session'
+import type { PlaybackRecoveryInfo, Session } from '../app/session'
 import { MAX_OFFSET_SECONDS, type SourceRole } from '../core/types'
 import { HoldButton, Icon, Popover, Segmented, Switch, usePopover } from './kit'
 import { ErrorText } from '../ui/ErrorDetails'
@@ -217,6 +217,7 @@ export function AutoAlign({ onOpenFrameSettings }: { onOpenFrameSettings?: () =>
   const busy = running || session.offsetBusy
   const bothReady = autoSync.ready
   const result = autoSync.lastResult
+  const recoveryMessage = playbackRecoveryMessage(snapshot.playbackRecovery)
 
   return (
     <div className="align">
@@ -249,8 +250,11 @@ export function AutoAlign({ onOpenFrameSettings }: { onOpenFrameSettings?: () =>
         )}
 
         <div className="menu-rule" />
-        <div className="menu-meta" role="status"><p>两路需有相同视角，可在「画面匹配」设置中调整范围</p>
-          <p>{session.frameSyncStatus}</p></div>
+        <div className="menu-meta" role="status">
+          <p>两路需有相同视角，可在「画面匹配」设置中调整范围</p>
+          <p>{session.frameSyncStatus}</p>
+          {recoveryMessage && <p>{recoveryMessage}</p>}
+        </div>
         <div className="row-split">
           <button type="button" className="btn-quiet" disabled={busy || !bothReady} onClick={() => void session.measureOnce()}>
             仅测量
@@ -302,20 +306,15 @@ export function HuyaFallbackPrompt(): React.ReactNode {
   )
 }
 
-export function PlaybackRecoveryPrompt(): React.ReactNode {
-  const session = useSession()
-  const snapshot = useSessionSnapshot()
-  const recovery = snapshot.playbackRecovery
+function playbackRecoveryMessage(recovery: PlaybackRecoveryInfo | null): string | null {
   if (!recovery) return null
-  const busy = session.autoSync.isRunning || session.offsetBusy
-  const ready = snapshot.autoSync.ready
-  return (
-    <div className="prompt" role="status">
-      <span className="prompt-text">{recovery.kind === 'reconnect'
-        ? '重新连接后，两路可能错开了'
-        : `画面刚卡顿，两路可能错开了约 ${recovery.driftSeconds?.toFixed(1)} 秒`}</span>
-      <button type="button" className="btn-quiet small" disabled={busy || !ready}
-        onClick={() => startAutoAlign(session)}>重新对齐</button>
-    </div>
-  )
+  const label = recovery.role === 'commentary' ? '解说流' : '视频流'
+  if (recovery.phase === 'waiting') return `画面刚卡顿，等待${label}恢复…`
+  if (recovery.phase === 'catching-up') return `${label}已恢复，正在更新到最新进度…`
+  if (recovery.phase === 'stabilizing') return `${label}已更新到最新，等待缓冲稳定…`
+  if (recovery.phase === 'syncing') return '缓冲已稳定，正在自动同步两路…'
+  if (recovery.kind === 'reconnect') return '最近发生重连，两路可能已有偏差'
+  return recovery.driftSeconds !== null
+    ? `最近发生卡顿，两路可能偏差约 ${recovery.driftSeconds.toFixed(1)} 秒`
+    : '最近发生卡顿，两路可能已有偏差'
 }

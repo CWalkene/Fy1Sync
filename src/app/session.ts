@@ -46,9 +46,11 @@ import { normalizeDouyuGift, normalizeDouyuSender } from '../core/douyuMetadata'
 import { DanmakuProcessor, DEFAULT_DANMAKU_PREFERENCES, readDanmakuPreferences, type DanmakuPreferences } from '../core/danmakuProcessing'
 import {
   clampLiveUserSeek,
+  LIVE_RECOVERY_CATCHUP_THRESHOLD_SECONDS,
   LIVE_SMOOTH_CATCHUP_MAX_SECONDS,
   LIVE_SMOOTH_CATCHUP_RATE,
   liveSyncTarget,
+  recoveryLiveTarget,
 } from '../media/timebase'
 import { createPlaybackProgress, observePlaybackProgress } from '../media/playbackProgress'
 import { PlaybackDiagnostics, type PlaybackStallSummary } from '../media/playbackDiagnostics'
@@ -56,6 +58,16 @@ import { errorDetails, type ErrorDetails } from '../core/errorDetails'
 
 /** Released danmaku kept for the chat list. */
 export const CHAT_HISTORY_LIMIT = 2000
+
+/** Stages of the automatic live recovery pipeline for a stalled live stream. */
+export type PlaybackRecoveryPhase = 'waiting' | 'catching-up' | 'stabilizing' | 'syncing'
+
+export interface PlaybackRecoveryInfo {
+  kind: 'stall' | 'reconnect'
+  driftSeconds: number | null
+  phase?: PlaybackRecoveryPhase
+  role?: SourceRole
+}
 
 /** What a component sees. Plain data, replaced wholesale on every change. */
 export interface SessionSnapshot {
@@ -99,7 +111,7 @@ export interface SessionSnapshot {
   notices: Notice[]
   buffers: Record<SourceRole, BufferState | null>
   qualityBusy: Record<SourceRole, boolean>
-  playbackRecovery: { kind: 'stall' | 'reconnect'; driftSeconds: number | null } | null
+  playbackRecovery: PlaybackRecoveryInfo | null
   huyaFallbackPrompt: (HuyaOfficialMatch & { role: SourceRole; sourceKey: string }) | null
   playbackDiagnostics: Record<SourceRole, PlaybackStallSummary | null>
 }
@@ -133,6 +145,32 @@ const PROXY_INSTABILITY_THRESHOLD = 2
 const BUFFER_REVIVAL_COOLDOWN_MS = 2_500
 /** How long a loaded source may play without presenting a frame before it is reported. */
 const PICTURE_TIMEOUT_MS = 15_000
+const OFFICIAL_RECOVERY_RESUME_MS = 1_000
+const OFFICIAL_RECOVERY_STABLE_MS = 3_000
+const OFFICIAL_RECOVERY_MIN_BUFFERED_AHEAD_SECONDS = 2.5
+const OFFICIAL_RECOVERY_BUFFER_FALLBACK_MS = 10_000
+const OFFICIAL_RECOVERY_CATCHUP_WINDOW_MS = 60_000
+const OFFICIAL_RECOVERY_MAX_CATCHUPS = 2
+const OFFICIAL_RECOVERY_MIN_PROGRESS_SECONDS = 0.1
+const COMMENTARY_SMOOTH_CATCHUP_MIN_LAG_SECONDS = 1.5
+const LIVE_CATCHUP_MAX_DURATION_MS = 26_000
+
+interface StreamRecoveryPipeline {
+  role: SourceRole
+  kind: 'stall' | 'reconnect'
+  driftSeconds: number | null
+  forceCatchup: boolean
+  fallbackManaged: boolean
+  phase: 'waiting' | 'catching-up' | 'stabilizing' | 'ready-for-sync'
+  generation: number
+  resumedSince: number | null
+  stabilizingStartedAt: number | null
+  stableSince: number | null
+  lastOfficialTime: number | null
+  lastCommentaryTime: number | null
+  lastTickAt: number | null
+  catchupToken: number
+}
 
 /** Relay states worth surfacing. `connected` is the absence of a problem, so it has no text. */
 const DANMAKU_STATE_TEXT: Record<string, string> = {
@@ -191,6 +229,12 @@ export class Session {
     roles: SourceRole[]
     generations: Record<SourceRole, number>
     preserveAlignment: boolean
+    mode: 'live-edge' | 'recovery-safe' | 'gain'
+    fromRecovery: boolean
+    targetGainSeconds?: number
+    baseOfficialTime?: number
+    baseCommentaryTime?: number
+    onComplete?: (completed: boolean) => void
     startedAt: number
     timer: ReturnType<typeof setInterval>
   } | null = null
@@ -224,12 +268,17 @@ export class Session {
   private diagnosticProgress = { official: createPlaybackProgress(), commentary: createPlaybackProgress() }
   private readonly diagnostics = new PlaybackDiagnostics()
   private playbackRecovery: SessionSnapshot['playbackRecovery'] = null
+  private officialRecovery: StreamRecoveryPipeline | null = null
+  private officialRecoverySeeking = false
+  private recoveryCatchupTimestamps: Record<SourceRole, number[]> = { official: [], commentary: [] }
+  private officialRecoveryToken = 0
   private observationTimer: ReturnType<typeof setInterval> | null = null
   private observationAt: number | null = null
   private diagnosticNotifyAt = 0
   private continuity = { official: 0, commentary: 0 }
   private observationRevision = { official: 0, commentary: 0 }
   private reconnectPending = false
+  private reconnectRoles: Record<SourceRole, boolean> = { official: false, commentary: false }
   private readonly changingSources = new Set<SourceRole>()
   private snapshotValue: SessionSnapshot
   private notifyQueued = false
@@ -311,7 +360,15 @@ export class Session {
     this.autoSync.onPhaseChange(phase => {
       const result = this.autoSync.result
       this.resetPlaybackObservation()
-      if (phase === 'done' && result?.applied && !result.failure && !result.dryRun) this.playbackRecovery = null
+      if (phase === 'done' && result?.applied && !result.failure && !result.dryRun) {
+        this.officialRecovery = null
+        this.playbackRecovery = null
+      } else if (phase === 'done' || phase === 'failed') {
+        if (this.officialRecovery?.phase === 'ready-for-sync') this.officialRecovery = null
+        if (this.playbackRecovery?.phase === 'syncing') {
+          this.playbackRecovery = { kind: this.playbackRecovery.kind, driftSeconds: this.playbackRecovery.driftSeconds }
+        }
+      }
       if ((phase === 'done' || phase === 'failed') && result?.plan && result.appliedRewind && result.failure?.kind !== 'cancelled') {
         this.planValue = result.plan
         this.requestedOffset = result.failure?.kind === 'buffer-limit' && result.estimate
@@ -804,7 +861,10 @@ export class Session {
   // ---------------------------------------------------------------- playback
 
   async setPlaying(playing: boolean): Promise<void> {
-    if (!playing) this.cancelLiveCatchup()
+    if (!playing) {
+      this.cancelLiveCatchup()
+      this.cancelOfficialRecovery(false)
+    }
     ++this.playbackIntentRevision
     this.playingValue = playing
     await this.engine.setPlaying(playing)
@@ -846,6 +906,20 @@ export class Session {
     })
   }
 
+  /** Conservative buffered live target used for stall/reconnect recovery. */
+  private roleRecoveryLiveTarget(role: SourceRole): number | null {
+    const state = this.engine.getState()[role]
+    const snap = this.engine.snapshot(role)
+    if (!snap?.ready || snap.timebase.kind !== 'live') return null
+    const video = this.engine.element(role)
+    return recoveryLiveTarget(snap.timebase, {
+      bufferedEnd: currentBufferedEnd(video),
+      livePosition: this.engine.livePosition(role),
+      currentTime: snap.currentTime,
+      localBuffer: Boolean(state.descriptor?.url.includes('/buffer/')),
+    })
+  }
+
   private canSmoothCatchup(roles: SourceRole[], gapSeconds: number): boolean {
     return gapSeconds > 0.15 && gapSeconds <= LIVE_SMOOTH_CATCHUP_MAX_SECONDS && roles.every(role => {
       const state = this.engine.getState()[role]
@@ -856,11 +930,25 @@ export class Session {
     })
   }
 
-  private startLiveCatchup(roles: SourceRole[], preserveAlignment: boolean): void {
+  private startLiveCatchup(
+    roles: SourceRole[],
+    preserveAlignment: boolean,
+    options: {
+      mode?: 'live-edge' | 'recovery-safe' | 'gain'
+      fromRecovery?: boolean
+      targetGainSeconds?: number
+      onComplete?: (completed: boolean) => void
+    } = {},
+  ): void {
+    const mode = options.mode ?? 'live-edge'
+    const fromRecovery = options.fromRecovery ?? false
     this.cancelLiveCatchup(false)
-    this.playbackRecovery = null
+    if (!fromRecovery) {
+      this.cancelOfficialRecovery(true)
+      this.playbackRecovery = null
+    }
     this.resetPlaybackObservation()
-    if (preserveAlignment) {
+    if (preserveAlignment || fromRecovery) {
       this.autoSync.cancel(false)
       ++this.autoRequestRevision
     } else {
@@ -873,7 +961,19 @@ export class Session {
     }
     const generations = { official: this.sourceGeneration.official, commentary: this.sourceGeneration.commentary }
     const timer = setInterval(() => this.tickLiveCatchup(), 80)
-    this.liveCatchup = { roles, generations, preserveAlignment, startedAt: this.now(), timer }
+    this.liveCatchup = {
+      roles,
+      generations,
+      preserveAlignment,
+      mode,
+      fromRecovery,
+      targetGainSeconds: options.targetGainSeconds,
+      baseOfficialTime: this.engine.element('official').currentTime,
+      baseCommentaryTime: this.engine.element('commentary').currentTime,
+      onComplete: options.onComplete,
+      startedAt: this.now(),
+      timer,
+    }
     this.notify()
   }
 
@@ -885,24 +985,39 @@ export class Session {
       return this.sourceGeneration[role] !== active.generations[role]
         || video.paused || video.seeking || video.ended
     })
-    if (invalid || this.now() - active.startedAt > 20_000) {
-      this.finishLiveCatchup()
+    if (invalid || this.now() - active.startedAt > LIVE_CATCHUP_MAX_DURATION_MS) {
+      this.finishLiveCatchup(false)
       return
     }
-    const gaps = active.roles.map(role => {
-      const target = this.roleLiveTarget(role)
-      return target === null ? 0 : Math.max(0, target - this.engine.element(role).currentTime)
-    })
-    const remaining = active.preserveAlignment ? Math.min(...gaps) : (gaps[0] ?? 0)
     const starved = active.roles.some(role => {
       const video = this.engine.element(role)
       const bufferedEnd = currentBufferedEnd(video)
       return bufferedEnd === null || bufferedEnd - video.currentTime < 0.2
     })
-    if (remaining <= 0.15 || starved) this.finishLiveCatchup()
+    if (active.mode === 'gain') {
+      const role = active.roles[0]!
+      const vO = this.engine.element('official')
+      const vC = this.engine.element('commentary')
+      const deltaO = vO.currentTime - (active.baseOfficialTime ?? vO.currentTime)
+      const deltaC = vC.currentTime - (active.baseCommentaryTime ?? vC.currentTime)
+      const recovered = role === 'official' ? deltaO - deltaC : deltaC - deltaO
+      const remainingGain = Math.max(0, (active.targetGainSeconds ?? 0) - recovered)
+      const liveTarget = this.roleLiveTarget(role)
+      const liveGap = liveTarget === null ? 0 : Math.max(0, liveTarget - this.engine.element(role).currentTime)
+      if (remainingGain <= 0.15) { this.finishLiveCatchup(true); return }
+      if (liveGap <= 0.15 || starved) { this.finishLiveCatchup(false); return }
+      return
+    }
+    const gaps = active.roles.map(role => {
+      const target = active.mode === 'recovery-safe' ? this.roleRecoveryLiveTarget(role) : this.roleLiveTarget(role)
+      return target === null ? 0 : Math.max(0, target - this.engine.element(role).currentTime)
+    })
+    const remaining = active.preserveAlignment ? Math.min(...gaps) : (gaps[0] ?? 0)
+    if (remaining <= 0.15) { this.finishLiveCatchup(true); return }
+    if (starved) this.finishLiveCatchup(false)
   }
 
-  private finishLiveCatchup(): void {
+  private finishLiveCatchup(completed = true): void {
     const active = this.liveCatchup
     if (!active) return
     clearInterval(active.timer)
@@ -912,7 +1027,7 @@ export class Session {
         try { this.engine.element(role).playbackRate = 1 } catch { /* ignore detached */ }
       }
     }
-    if (!active.preserveAlignment && active.roles.length === 1) {
+    if (!active.fromRecovery && !active.preserveAlignment && active.roles.length === 1) {
       const role = active.roles[0]!
       if (this.sourceGeneration[role] === active.generations[role]) {
         this.applied = { ...this.applied, [role]: 0 }
@@ -922,6 +1037,7 @@ export class Session {
     const commentary = this.engine.snapshot('commentary')
     if (commentary) this.timeline.handleSeek(commentary.currentTime)
     this.resetPlaybackObservation()
+    active.onComplete?.(completed)
     this.notify()
   }
 
@@ -1009,6 +1125,7 @@ export class Session {
     this.resetPlaybackObservation()
     if (reduced) {
       this.cancelLiveCatchup(false)
+      this.cancelOfficialRecovery(false)
       this.stopScheduler()
       this.autoSync.cancel(false)
     } else {
@@ -1020,6 +1137,7 @@ export class Session {
     if (this.disposed || this.playbackPending >= 32) return Promise.resolve(false)
     const generations = { official: this.sourceGeneration.official, commentary: this.sourceGeneration.commentary }
     this.cancelLiveCatchup(false)
+    this.cancelOfficialRecovery(true)
     this.playbackRecovery = null
     this.resetPlaybackObservation()
     this.autoSync.cancel(false)
@@ -1124,6 +1242,7 @@ export class Session {
     if (!SOURCE_ROLES.includes(role) || this.disposed || this.playbackPending >= 32) return Promise.resolve(false)
     const generation = this.sourceGeneration[role]
     this.cancelLiveCatchup(false)
+    this.cancelOfficialRecovery(true)
     this.playbackRecovery = null
     this.resetPlaybackObservation()
     this.autoSync.cancel(true); ++this.autoRequestRevision
@@ -1184,6 +1303,7 @@ export class Session {
     nextOffset = clampOffset(nextOffset)
     this.cancelLiveCatchup(false)
     if (!options.fromAuto) {
+      this.cancelOfficialRecovery(true)
       this.playbackRecovery = null
       this.resetPlaybackObservation()
       // Manual input wins over a scheduled run, and revokes its authorization: after a
@@ -1378,6 +1498,7 @@ export class Session {
   private canObservePlayback(): boolean {
     return !this.disposed && !this.pipPresentationReduced && !this.autoSync.isRunning
       && !this.automaticSeek && !this.offsetDrain && this.playbackPending === 0 && !this.liveCatchup
+      && !this.officialRecoverySeeking
       && this.changingSources.size === 0 && !SOURCE_ROLES.some(role => this.qualityBusy[role]
         || this.engine.playbackSample(role).busy)
   }
@@ -1386,6 +1507,7 @@ export class Session {
     this.progress = createPlaybackProgress()
     this.diagnosticProgress = { official: createPlaybackProgress(), commentary: createPlaybackProgress() }
     this.reconnectPending = false
+    this.reconnectRoles = { official: false, commentary: false }
     for (const role of SOURCE_ROLES) {
       this.diagnostics.endStall(role)
       const sample = this.engine.playbackSample(role)
@@ -1404,7 +1526,398 @@ export class Session {
     ++this.playbackIntentRevision
     if (this.observationTimer !== null) clearInterval(this.observationTimer)
     this.observationTimer = null
+    this.cancelOfficialRecovery(false)
     this.resetPlaybackObservation()
+  }
+
+  private isRoleLiveStream(role: SourceRole): boolean {
+    const state = this.engine.getState()[role]
+    if (state.status === 'empty') return false
+    const timebase = this.engine.snapshot(role)?.timebase ?? state.timebase
+    if (timebase) return timebase.kind === 'live'
+    return Boolean(state.descriptor?.url.includes('/buffer/'))
+  }
+
+  private canUseRecoveryCatchupQuota(role: SourceRole, now = this.now()): boolean {
+    const recent = this.recoveryCatchupTimestamps[role].filter(at => now - at <= OFFICIAL_RECOVERY_CATCHUP_WINDOW_MS)
+    this.recoveryCatchupTimestamps[role] = recent
+    return recent.length < OFFICIAL_RECOVERY_MAX_CATCHUPS
+  }
+
+  /**
+   * Starts or attaches to the staged live recovery pipeline while the viewer is on
+   * commentary fallback. Non-live (VOD) sources stay untouched and sync immediately.
+   */
+  beginOfficialFallbackRecovery(): void {
+    if (this.disposed || !this.isRoleLiveStream('official')) return
+    const generation = this.sourceGeneration.official
+    if (this.officialRecovery && this.officialRecovery.role === 'official' && this.officialRecovery.generation === generation) {
+      this.officialRecovery.fallbackManaged = true
+      return
+    }
+    const kind = this.playbackRecovery?.kind ?? 'stall'
+    const driftSeconds = this.playbackRecovery?.driftSeconds ?? null
+    this.officialRecovery = {
+      role: 'official',
+      kind,
+      driftSeconds,
+      forceCatchup: kind === 'reconnect',
+      fallbackManaged: true,
+      phase: 'waiting',
+      generation,
+      resumedSince: null,
+      stabilizingStartedAt: null,
+      stableSince: null,
+      lastOfficialTime: null,
+      lastCommentaryTime: null,
+      lastTickAt: null,
+      catchupToken: ++this.officialRecoveryToken,
+    }
+    this.playbackRecovery = { kind, driftSeconds, phase: 'waiting', role: 'official' }
+    this.notify()
+  }
+
+  /** Releases fallback ownership of the staged recovery pipeline when leaving fallback mode. */
+  cancelOfficialFallbackRecovery(): void {
+    const pipeline = this.officialRecovery
+    if (!pipeline?.fallbackManaged) return
+    pipeline.fallbackManaged = false
+    const autoAuthorized = this.settingsValue.autoSyncEnabled && this.autoSync.autoApplyAuthorized
+    if (pipeline.phase === 'ready-for-sync' || (this.mainRoleValue === 'official' && !autoAuthorized)) {
+      this.cancelOfficialRecovery(false)
+    }
+  }
+
+  /** True when official has finished live catch-up and buffer stabilization (or is not live). */
+  isOfficialRecoveryReadyForSync(): boolean {
+    if (!this.isRoleLiveStream('official')) return true
+    if (!this.officialRecovery || this.officialRecovery.role !== 'official') return true
+    return this.officialRecovery.phase === 'ready-for-sync'
+  }
+
+  private cancelOfficialRecovery(clearPrompt: boolean): void {
+    const hadPipeline = this.officialRecovery !== null
+    this.officialRecovery = null
+    ++this.officialRecoveryToken
+    if (clearPrompt) {
+      this.playbackRecovery = null
+    } else if (this.playbackRecovery?.phase && !this.autoSync.isRunning) {
+      this.playbackRecovery = { kind: this.playbackRecovery.kind, driftSeconds: this.playbackRecovery.driftSeconds }
+    }
+    if (hadPipeline) this.notify()
+  }
+
+  private startStreamRecoveryPipeline(input: {
+    role: SourceRole
+    kind: 'stall' | 'reconnect'
+    driftSeconds: number | null
+    forceCatchup: boolean
+    alreadyResumed: boolean
+  }): void {
+    const fallbackManaged = input.role === 'official' && Boolean(this.officialRecovery?.fallbackManaged)
+    const pipeline: StreamRecoveryPipeline = {
+      role: input.role,
+      kind: input.kind,
+      driftSeconds: input.driftSeconds,
+      forceCatchup: input.forceCatchup,
+      fallbackManaged,
+      phase: 'waiting',
+      generation: this.sourceGeneration[input.role],
+      resumedSince: null,
+      stabilizingStartedAt: null,
+      stableSince: null,
+      lastOfficialTime: null,
+      lastCommentaryTime: null,
+      lastTickAt: null,
+      catchupToken: ++this.officialRecoveryToken,
+    }
+    this.officialRecovery = pipeline
+    if (input.alreadyResumed) {
+      this.attemptStreamCatchup(pipeline)
+    } else {
+      this.playbackRecovery = { kind: pipeline.kind, driftSeconds: pipeline.driftSeconds, phase: 'waiting', role: pipeline.role }
+      this.notify()
+    }
+  }
+
+  private attemptStreamCatchup(pipeline: StreamRecoveryPipeline): void {
+    const role = pipeline.role
+    if (this.disposed || this.officialRecovery !== pipeline || pipeline.generation !== this.sourceGeneration[role]) return
+    const now = this.now()
+    const canCatchup = this.canUseRecoveryCatchupQuota(role, now)
+    const snap = this.engine.snapshot(role)
+    const target = this.roleRecoveryLiveTarget(role)
+    const lag = snap && target !== null ? target - snap.currentTime : 0
+
+    if (role === 'commentary') {
+      // Commentary carries main audio: smoothly catch up gaps within 5s without dropping words;
+      // jump directly to the safe live target when lag exceeds the 5s smooth limit.
+      if (canCatchup && target !== null && lag > COMMENTARY_SMOOTH_CATCHUP_MIN_LAG_SECONDS
+        && lag <= LIVE_SMOOTH_CATCHUP_MAX_SECONDS && this.canSmoothCatchup(['commentary'], lag)) {
+        this.recoveryCatchupTimestamps.commentary.push(now)
+        this.officialRecovery = null
+        this.playbackRecovery = { kind: pipeline.kind, driftSeconds: pipeline.driftSeconds, phase: 'catching-up', role: 'commentary' }
+        this.startLiveCatchup(['commentary'], true, {
+          mode: 'recovery-safe',
+          fromRecovery: true,
+          onComplete: (completed) => {
+            const autoAuthorized = this.settingsValue.autoSyncEnabled && this.autoSync.autoApplyAuthorized
+            if (autoAuthorized && this.canObservePlayback()) {
+              this.playbackRecovery = { kind: pipeline.kind, driftSeconds: pipeline.driftSeconds, phase: 'syncing', role: 'commentary' }
+              this.startScheduler()
+              void this.executeSync(false)
+              return
+            }
+            const driftRecovered = completed && pipeline.kind === 'stall' && pipeline.driftSeconds !== null
+              && Math.abs(lag - pipeline.driftSeconds) <= 0.75
+            this.playbackRecovery = driftRecovered
+              ? null
+              : { kind: pipeline.kind, driftSeconds: pipeline.driftSeconds }
+          },
+        })
+        return
+      }
+      const shouldSeekCommentary = canCatchup && target !== null
+        && (lag > LIVE_SMOOTH_CATCHUP_MAX_SECONDS || (pipeline.forceCatchup && lag > COMMENTARY_SMOOTH_CATCHUP_MIN_LAG_SECONDS))
+      if (!shouldSeekCommentary) {
+        this.officialRecovery = null
+        this.playbackRecovery = { kind: pipeline.kind, driftSeconds: pipeline.driftSeconds }
+        this.notify()
+        const autoAuthorized = this.settingsValue.autoSyncEnabled && this.autoSync.autoApplyAuthorized
+        if (autoAuthorized && this.canObservePlayback()) {
+          this.startScheduler()
+          void this.executeSync(false)
+        }
+        return
+      }
+      this.recoveryCatchupTimestamps.commentary.push(now)
+      pipeline.phase = 'catching-up'
+      const token = ++this.officialRecoveryToken
+      pipeline.catchupToken = token
+      this.officialRecoverySeeking = true
+      this.playbackRecovery = { kind: pipeline.kind, driftSeconds: pipeline.driftSeconds, phase: 'catching-up', role: 'commentary' }
+      this.notify()
+      void this.performStreamRecoverySeek(pipeline, target, pipeline.generation, token)
+      return
+    }
+
+    const shouldSeek = canCatchup && target !== null
+      && (lag > LIVE_RECOVERY_CATCHUP_THRESHOLD_SECONDS || (pipeline.forceCatchup && lag > 0.5))
+
+    if (!shouldSeek) {
+      pipeline.forceCatchup = false
+      this.enterStreamStabilizing(pipeline)
+      return
+    }
+
+    this.recoveryCatchupTimestamps.official.push(now)
+    pipeline.phase = 'catching-up'
+    const token = ++this.officialRecoveryToken
+    pipeline.catchupToken = token
+    this.officialRecoverySeeking = true
+    this.playbackRecovery = { kind: pipeline.kind, driftSeconds: pipeline.driftSeconds, phase: 'catching-up', role: 'official' }
+    this.notify()
+    void this.performStreamRecoverySeek(pipeline, target, pipeline.generation, token)
+  }
+
+  private async performStreamRecoverySeek(
+    pipeline: StreamRecoveryPipeline,
+    target: number,
+    generation: number,
+    token: number,
+  ): Promise<void> {
+    const role = pipeline.role
+    try {
+      if (this.automaticSeek) { await this.automaticSeek.done; this.automaticSeek.capture() }
+      if (this.offsetDrain) await this.offsetDrain
+      if (this.disposed || this.officialRecovery !== pipeline || pipeline.catchupToken !== token
+        || this.sourceGeneration[role] !== generation) return
+      await this.engine.seek(role, target)
+    } finally {
+      this.officialRecoverySeeking = false
+    }
+    if (this.disposed || this.officialRecovery !== pipeline || pipeline.catchupToken !== token
+      || this.sourceGeneration[role] !== generation) return
+    this.applied = { ...this.applied, [role]: 0 }
+    this.requestedOffset = offsetFromRewind(this.applied)
+    if (role === 'commentary') {
+      const commentary = this.engine.snapshot('commentary')
+      if (commentary) this.timeline.handleSeek(commentary.currentTime)
+      this.danmakuProcessor.reset()
+    }
+    this.progress = createPlaybackProgress()
+    for (const candidate of SOURCE_ROLES) {
+      const sample = this.engine.playbackSample(candidate)
+      this.continuity[candidate] = sample.discontinuities
+      this.observationRevision[candidate] = sample.observationRevision
+    }
+    pipeline.forceCatchup = false
+    this.enterStreamStabilizing(pipeline)
+  }
+
+  private enterStreamStabilizing(pipeline: StreamRecoveryPipeline): void {
+    pipeline.phase = 'stabilizing'
+    pipeline.stabilizingStartedAt = this.now()
+    pipeline.stableSince = null
+    pipeline.lastOfficialTime = null
+    pipeline.lastCommentaryTime = null
+    pipeline.lastTickAt = null
+    this.playbackRecovery = { kind: pipeline.kind, driftSeconds: pipeline.driftSeconds, phase: 'stabilizing', role: pipeline.role }
+    this.notify()
+  }
+
+  private isStreamHealthy(
+    role: SourceRole,
+    sample: ReturnType<MediaEngine['playbackSample']>,
+    media: EngineState[SourceRole],
+  ): boolean {
+    const buffer = this.bufferStates[role]
+    return media.status === 'ready' && !media.buffering && !sample.paused && !sample.seeking && !sample.ended
+      && sample.readyState >= 3 && (buffer === null || buffer.state === 'ready')
+  }
+
+  private tickStreamRecovery(
+    at: number,
+    samples: Record<SourceRole, ReturnType<MediaEngine['playbackSample']>>,
+    media: EngineState,
+    timerLateMs: number,
+    discontinuities: Record<SourceRole, boolean>,
+  ): void {
+    const pipeline = this.officialRecovery
+    if (!pipeline || this.disposed) return
+    const role = pipeline.role
+    if (pipeline.generation !== this.sourceGeneration[role]) {
+      this.cancelOfficialRecovery(false)
+      return
+    }
+    if (this.officialRecoverySeeking) return
+    if (pipeline.phase === 'ready-for-sync') {
+      if (!pipeline.fallbackManaged) {
+        const autoAuthorized = this.settingsValue.autoSyncEnabled && this.autoSync.autoApplyAuthorized
+        if (autoAuthorized && this.canObservePlayback()) {
+          this.officialRecovery = null
+          this.playbackRecovery = { kind: pipeline.kind, driftSeconds: pipeline.driftSeconds, phase: 'syncing', role }
+          this.notify()
+          this.startScheduler()
+          void this.executeSync(false)
+        } else {
+          this.cancelOfficialRecovery(false)
+        }
+      }
+      return
+    }
+    if (this.pipPresentationReduced || !this.playingValue || this.changingSources.size > 0
+      || this.qualityBusy.official || this.qualityBusy.commentary
+      || samples[role].paused || samples[role].ended) {
+      pipeline.resumedSince = null
+      pipeline.stableSince = null
+      pipeline.lastOfficialTime = null
+      pipeline.lastCommentaryTime = null
+      pipeline.lastTickAt = null
+      return
+    }
+
+    const targetHealthy = this.isStreamHealthy(role, samples[role], media[role])
+    const targetDiscontinuity = discontinuities[role]
+
+    if (pipeline.phase === 'waiting') {
+      if (targetDiscontinuity) pipeline.forceCatchup = true
+      if (!targetHealthy) {
+        pipeline.resumedSince = null
+        pipeline.lastOfficialTime = null
+        pipeline.lastCommentaryTime = null
+        pipeline.lastTickAt = null
+        return
+      }
+      const prevTime = role === 'official' ? pipeline.lastOfficialTime : pipeline.lastCommentaryTime
+      const prevAt = pipeline.lastTickAt
+      if (prevTime !== null && prevAt !== null && timerLateMs <= 1000
+        && samples[role].currentTime - prevTime >= OFFICIAL_RECOVERY_MIN_PROGRESS_SECONDS) {
+        pipeline.resumedSince ??= prevAt
+        if (at - pipeline.resumedSince >= OFFICIAL_RECOVERY_RESUME_MS) {
+          this.attemptStreamCatchup(pipeline)
+          return
+        }
+      } else if (prevTime !== null) {
+        pipeline.resumedSince = null
+      }
+      if (role === 'official') pipeline.lastOfficialTime = samples.official.currentTime
+      else pipeline.lastCommentaryTime = samples.commentary.currentTime
+      pipeline.lastTickAt = at
+      return
+    }
+
+    if (pipeline.phase === 'stabilizing') {
+      const targetStalledAgain = !targetHealthy || targetDiscontinuity
+        || Boolean(this.diagnostics.summary(role)?.ongoing)
+      if (targetStalledAgain) {
+        pipeline.phase = 'waiting'
+        pipeline.forceCatchup = pipeline.forceCatchup || targetDiscontinuity
+        pipeline.resumedSince = null
+        pipeline.stabilizingStartedAt = null
+        pipeline.stableSince = null
+        pipeline.lastOfficialTime = null
+        pipeline.lastCommentaryTime = null
+        pipeline.lastTickAt = null
+        this.playbackRecovery = { kind: pipeline.kind, driftSeconds: pipeline.driftSeconds, phase: 'waiting', role }
+        this.notify()
+        return
+      }
+
+      const peerRole: SourceRole = role === 'official' ? 'commentary' : 'official'
+      const peerHealthy = media[peerRole].status === 'ready'
+        && !samples[peerRole].paused && !samples[peerRole].seeking && !samples[peerRole].ended
+      if (!peerHealthy) {
+        pipeline.stableSince = null
+        pipeline.lastOfficialTime = role === 'official' ? samples.official.currentTime : null
+        pipeline.lastCommentaryTime = role === 'commentary' ? samples.commentary.currentTime : null
+        pipeline.lastTickAt = at
+        return
+      }
+
+      const prevO = pipeline.lastOfficialTime
+      const prevC = pipeline.lastCommentaryTime
+      const prevAt = pipeline.lastTickAt
+      if (prevO !== null && prevC !== null && prevAt !== null && timerLateMs <= 1000
+        && samples.official.currentTime - prevO >= OFFICIAL_RECOVERY_MIN_PROGRESS_SECONDS
+        && samples.commentary.currentTime - prevC >= OFFICIAL_RECOVERY_MIN_PROGRESS_SECONDS) {
+        pipeline.stableSince ??= prevAt
+      } else if (prevO !== null && prevC !== null) {
+        pipeline.stableSince = null
+      }
+      pipeline.lastOfficialTime = samples.official.currentTime
+      pipeline.lastCommentaryTime = samples.commentary.currentTime
+      pipeline.lastTickAt = at
+
+      const stableMs = pipeline.stableSince !== null ? at - pipeline.stableSince : 0
+      const stabilizingElapsed = pipeline.stabilizingStartedAt !== null ? at - pipeline.stabilizingStartedAt : 0
+      const bufferedEnd = currentBufferedEnd(this.engine.element(role))
+      const bufferedAhead = bufferedEnd !== null ? Math.max(0, bufferedEnd - samples[role].currentTime) : 0
+      const bothReady = this.isSyncReady('official') && this.isSyncReady('commentary')
+      const bufferOk = bufferedAhead >= OFFICIAL_RECOVERY_MIN_BUFFERED_AHEAD_SECONDS
+        || stabilizingElapsed >= OFFICIAL_RECOVERY_BUFFER_FALLBACK_MS
+
+      if (stableMs >= OFFICIAL_RECOVERY_STABLE_MS && bothReady && bufferOk) {
+        if (pipeline.fallbackManaged) {
+          pipeline.phase = 'ready-for-sync'
+          this.playbackRecovery = { kind: pipeline.kind, driftSeconds: pipeline.driftSeconds, phase: 'syncing', role }
+          this.notify()
+          return
+        }
+        const autoAuthorized = this.settingsValue.autoSyncEnabled && this.autoSync.autoApplyAuthorized
+        if (autoAuthorized && this.canObservePlayback()) {
+          this.officialRecovery = null
+          this.playbackRecovery = { kind: pipeline.kind, driftSeconds: pipeline.driftSeconds, phase: 'syncing', role }
+          this.notify()
+          this.startScheduler()
+          void this.executeSync(false)
+          return
+        }
+        this.officialRecovery = null
+        this.playbackRecovery = { kind: pipeline.kind, driftSeconds: pipeline.driftSeconds }
+        this.notify()
+      }
+    }
   }
 
   private observePlayback(): void {
@@ -1417,6 +1930,7 @@ export class Session {
     const media = this.engine.getState()
     const paired = enabled && SOURCE_ROLES.every(role => media[role].status === 'ready')
     let diagnosticChanged = false
+    const roleDiscontinuities: Record<SourceRole, boolean> = { official: false, commentary: false }
     for (const role of SOURCE_ROLES) {
       const sample = samples[role]
       const observing = enabled && media[role].status === 'ready'
@@ -1436,25 +1950,90 @@ export class Session {
         if (individual.ended.length) diagnosticChanged = true
         this.diagnostics.endStall(role)
       }
-      if (paired && !sample.paused && !sample.seeking && !sample.ended
-        && sample.discontinuities > this.continuity[role]) this.reconnectPending = true
+      if (sample.discontinuities > this.continuity[role]) {
+        if (!this.officialRecoverySeeking && !sample.paused && !sample.seeking && !sample.ended) {
+          roleDiscontinuities[role] = true
+        }
+        if (paired && !sample.paused && !sample.seeking && !sample.ended) {
+          this.reconnectPending = true
+          this.reconnectRoles[role] = true
+        }
+      }
       this.continuity[role] = sample.discontinuities
       this.observationRevision[role] = sample.observationRevision
     }
     const result = observePlaybackProgress(this.progress, { at, ...samples }, paired)
     this.progress = result.state
     if (!paired || SOURCE_ROLES.some(role => samples[role].paused || samples[role].seeking || samples[role].ended)
-      || timerLateMs > 1000) this.reconnectPending = false
-    if (result.recovery || (this.reconnectPending && !result.state.episode)) {
-      this.playbackRecovery = this.reconnectPending
-        ? { kind: 'reconnect', driftSeconds: null }
-        : { kind: 'stall', driftSeconds: result.recovery!.driftSeconds }
+      || timerLateMs > 1000) {
       this.reconnectPending = false
-      this.notify()
-      // Failure keeps the prompt. Neither this call nor a scheduler tick can re-arm it.
-      if (this.settingsValue.autoSyncEnabled && this.autoSync.autoApplyAuthorized && this.canObservePlayback()) {
-        this.startScheduler()
-        void this.executeSync(false)
+      this.reconnectRoles = { official: false, commentary: false }
+    }
+    if (this.officialRecovery) {
+      this.reconnectPending = false
+      this.reconnectRoles = { official: false, commentary: false }
+      this.tickStreamRecovery(at, samples, media, timerLateMs, roleDiscontinuities)
+    } else if (result.recovery || (this.reconnectPending && !result.state.episode)) {
+      const isReconnect = this.reconnectPending
+      const officialInvolved = isReconnect
+        ? this.reconnectRoles.official
+        : Boolean(result.recovery?.roles.includes('official'))
+      const commentaryInvolved = isReconnect
+        ? this.reconnectRoles.commentary
+        : Boolean(result.recovery?.roles.includes('commentary'))
+      const kind: 'stall' | 'reconnect' = isReconnect ? 'reconnect' : 'stall'
+      const driftSeconds = isReconnect ? null : result.recovery!.driftSeconds
+      this.reconnectPending = false
+      this.reconnectRoles = { official: false, commentary: false }
+      const inBackground = this.mainRoleValue === 'commentary'
+      const autoAuthorized = this.settingsValue.autoSyncEnabled && this.autoSync.autoApplyAuthorized
+      if (officialInvolved && this.isRoleLiveStream('official') && (inBackground || autoAuthorized)) {
+        this.startStreamRecoveryPipeline({
+          role: 'official',
+          kind,
+          driftSeconds,
+          forceCatchup: isReconnect,
+          alreadyResumed: true,
+        })
+      } else if (officialInvolved && !commentaryInvolved && !isReconnect && this.isRoleLiveStream('official')
+        && driftSeconds !== null && driftSeconds <= LIVE_SMOOTH_CATCHUP_MAX_SECONDS) {
+        // Short main-screen official stall (<= 5s): smoothly speed up official to replay missed frames
+        // and catch back up to the uninterrupted commentary audio without seeking.
+        const snapO = this.engine.snapshot('official')
+        const liveTarget = this.roleLiveTarget('official')
+        const availableLag = snapO && liveTarget !== null ? Math.max(0, liveTarget - snapO.currentTime) : 0
+        const gain = Math.min(driftSeconds, availableLag)
+        if (gain >= 0.5 && this.canUseRecoveryCatchupQuota('official', at) && this.canSmoothCatchup(['official'], gain)) {
+          this.recoveryCatchupTimestamps.official.push(at)
+          this.playbackRecovery = { kind, driftSeconds, phase: 'catching-up', role: 'official' }
+          this.startLiveCatchup(['official'], true, {
+            mode: 'gain',
+            fromRecovery: true,
+            targetGainSeconds: gain,
+            onComplete: (completed) => {
+              this.playbackRecovery = completed ? null : { kind, driftSeconds }
+            },
+          })
+        } else {
+          this.playbackRecovery = { kind, driftSeconds }
+          this.notify()
+        }
+      } else if (commentaryInvolved && this.isRoleLiveStream('commentary')) {
+        this.startStreamRecoveryPipeline({
+          role: 'commentary',
+          kind,
+          driftSeconds,
+          forceCatchup: isReconnect,
+          alreadyResumed: true,
+        })
+      } else {
+        this.playbackRecovery = { kind, driftSeconds }
+        this.notify()
+        // Failure keeps the prompt. Neither this call nor a scheduler tick can re-arm it.
+        if (autoAuthorized && this.canObservePlayback()) {
+          this.startScheduler()
+          void this.executeSync(false)
+        }
       }
     }
     if (diagnosticChanged || at - this.diagnosticNotifyAt >= 1000) {
@@ -1488,6 +2067,10 @@ export class Session {
   private async executeSync(authorize: boolean, options?: { silentSuccess?: boolean }): Promise<AutoSyncRunResult> {
     if (!authorize && (!this.autoSync.autoApplyAuthorized || this.autoSync.isRunning)) return this.cancelledSyncResult()
     this.cancelLiveCatchup(false)
+    if (authorize && this.officialRecovery) {
+      this.officialRecovery = null
+      ++this.officialRecoveryToken
+    }
     const revision = ++this.autoRequestRevision
     if (this.offsetDrain) await this.offsetDrain
     if (revision !== this.autoRequestRevision || this.disposed
@@ -1559,8 +2142,9 @@ export class Session {
     this.frameSampler = null
     this.pendingCodecFallbackRemount.delete(role)
     this.proxyInstabilityAt[role] = []
+    this.recoveryCatchupTimestamps[role] = []
     if (this.huyaFallbackPromptValue?.role === role) this.huyaFallbackPromptValue = null
-    this.playbackRecovery = null
+    this.cancelOfficialRecovery(true)
     this.diagnostics.reset(role)
     this.continuity[role] = 0
     this.resetPlaybackObservation()

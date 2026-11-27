@@ -101,8 +101,12 @@ export function clampSeek(target: number, timebase: Timebase): ClampedSeek {
 const LIVE_FALLBACK_BEHIND_SECONDS = 6
 /** Safety margin kept ahead of the playhead when syncing to the buffered live tail. */
 export const LIVE_SYNC_MARGIN_SECONDS = 0.5
+/** Safety margin reserved behind live edge when catching up after a stall or reconnect. */
+export const LIVE_RECOVERY_SAFETY_MARGIN_SECONDS = 4
+/** Lag behind the recovery live target that triggers an automatic catch-up seek. */
+export const LIVE_RECOVERY_CATCHUP_THRESHOLD_SECONDS = 3
 /** Gaps up to this threshold catch up smoothly via playbackRate instead of flushing the decoder. */
-export const LIVE_SMOOTH_CATCHUP_MAX_SECONDS = 4
+export const LIVE_SMOOTH_CATCHUP_MAX_SECONDS = 5
 /** Playback rate used during smooth live catch-up. */
 export const LIVE_SMOOTH_CATCHUP_RATE = 1.25
 
@@ -150,6 +154,32 @@ export function liveSyncTarget(timebase: Timebase, options: LiveSyncTargetOption
     target = options.livePosition != null && Number.isFinite(options.livePosition)
       ? Math.min(options.livePosition, seekableEnd)
       : edgeTarget
+  }
+
+  const bounded = Math.max(seekableStart, Math.min(seekableEnd, target))
+  if (options.currentTime != null && Number.isFinite(options.currentTime) && bounded < options.currentTime) {
+    return Math.min(seekableEnd, options.currentTime)
+  }
+  return bounded
+}
+
+/**
+ * Conservative live target used after a stall/reconnect: leaves a buffer safety margin
+ * behind the live edge so playback does not immediately re-stall, and never seeks backwards.
+ */
+export function recoveryLiveTarget(timebase: Timebase, options: LiveSyncTargetOptions = {}): number | null {
+  if (timebase.kind !== 'live') return null
+  const margin = options.marginSeconds ?? LIVE_RECOVERY_SAFETY_MARGIN_SECONDS
+  const { seekableStart, seekableEnd } = timebase
+  const safeEdge = Math.max(seekableStart, seekableEnd - margin)
+
+  let target: number
+  if (options.localBuffer) {
+    target = safeEdge
+  } else if (options.livePosition != null && Number.isFinite(options.livePosition)) {
+    target = Math.min(options.livePosition, safeEdge)
+  } else {
+    target = safeEdge
   }
 
   const bounded = Math.max(seekableStart, Math.min(seekableEnd, target))

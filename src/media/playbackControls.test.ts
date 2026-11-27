@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { latestPlayableTime, PlaybackControls } from './playbackControls'
-import { clampLiveUserSeek, clampPlayableSeek, liveSyncTarget } from './timebase'
+import { clampLiveUserSeek, clampPlayableSeek, liveSyncTarget, recoveryLiveTarget } from './timebase'
 import { IndependentMedia } from './independentMedia'
 
 function fixture(livePosition: () => number | null = () => null) {
@@ -41,6 +41,13 @@ describe('where 回到直播 lands', () => {
     // Allows dragging right into the buffered bar on the right without snapping back to 132.
     expect(clampLiveUserSeek(149, live, { bufferedEnd: 150, livePosition: 132, currentTime: 140 }))
       .toEqual({ target: 149, clamped: false, shortfall: 0 })
+  })
+  it('computes a conservative recovery live target that preserves safety margin and never rewinds', () => {
+    expect(recoveryLiveTarget(live, { localBuffer: true, currentTime: 120 })).toBe(146)
+    expect(recoveryLiveTarget(live, { localBuffer: false, livePosition: 143, currentTime: 120 })).toBe(143)
+    expect(recoveryLiveTarget(live, { localBuffer: false, livePosition: 149, currentTime: 120 })).toBe(146)
+    expect(recoveryLiveTarget(live, { localBuffer: true, currentTime: 148 })).toBe(148)
+    expect(recoveryLiveTarget({ kind: 'vod', duration: 600 }, { currentTime: 120 })).toBeNull()
   })
 })
 describe('headless playback controls', () => {

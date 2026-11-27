@@ -11,7 +11,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { apiClient } from '../app/apiClient'
 import { useDockFold, useFullscreen, useMediaMount, useOverlayVisibility, usePublishedHeight } from '../app/hooks'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
-import { SEEK_SHORTCUT_STEPS, shortcutActionFor, shortcutTitle } from '../app/shortcuts'
+import { isControlShortcutCode, SEEK_SHORTCUT_STEPS, shortcutActionFor, shortcutTitle, type ShortcutAction } from '../app/shortcuts'
 import { useCamera } from '../app/useCamera'
 import { isCommercialBreakActive, TWITCH_COMMERCIAL_BREAK_NOTICE } from '../core/commercialBreak'
 import { SOURCE_ROLES, type SourceRole } from '../core/types'
@@ -44,7 +44,7 @@ import { ErrorText } from '../ui/ErrorDetails'
 import { setNoticeSink, syncLiveNotices } from './douyu/followingNotices'
 import { SettingsSheet, type SettingsSection, type SettingsTarget } from './SettingsSheet'
 import { SourceChip } from './SourceChip'
-import { SourceLoaderProvider, useSourceLoader } from './sources'
+import { ROLE_LABEL, SourceLoaderProvider, useSourceLoader } from './sources'
 import { ADD_STREAM_POPOVER, ExtraStreams } from './streams/ExtraStreams'
 import { AutoAlign, HuyaFallbackPrompt, nudgeStepFor, PlaybackRecoveryPrompt, startAutoAlign, SyncCapsule, useNudge } from './sync'
 import { useComposer } from './composer'
@@ -114,6 +114,11 @@ function StudioView({ settingsAt, setSettingsAt }: {
   const setRolePreviewHidden = useCallback((role: SourceRole, hidden: boolean) => {
     setPreviewHiddenByRole((prev) => (prev[role] === hidden ? prev : { ...prev, [role]: hidden }))
   }, [])
+  const toggleOtherPreview = useCallback(() => {
+    const currentOther: SourceRole = session.snapshot.mainRole === 'official' ? 'commentary' : 'official'
+    if (session.snapshot.media[currentOther].status === 'empty') return
+    setPreviewHiddenByRole((prev) => ({ ...prev, [currentOther]: !prev[currentOther] }))
+  }, [session])
   const [officialFallback, setOfficialFallback] = useState<OfficialFallbackState | null>(null)
   const fallbackSyncRun = useRef(0)
   const fallbackSyncOwned = useRef(false)
@@ -154,11 +159,14 @@ function StudioView({ settingsAt, setSettingsAt }: {
   const switchingQuality = snapshot.qualityBusy.official || snapshot.qualityBusy.commentary
   const busyChrome = favorites || intake || tuning || settingsAt !== null || addingStream || scheduleOpen || onChrome || switchingQuality || embeddedLogin !== null
   const chrome = useOverlayVisibility(3200, !snapshot.playing || busyChrome)
-  const isSilentAlignKey = (event: React.KeyboardEvent<HTMLElement>): boolean => {
-    if (!snapshot.settings.shortcutsEnabled || embeddedLogin || event.defaultPrevented || event.ctrlKey || event.metaKey) return false
+  const isSilentShortcutKey = (event: React.KeyboardEvent<HTMLElement>): boolean => {
+    if (!snapshot.settings.shortcutsEnabled || embeddedLogin || event.defaultPrevented || event.altKey || event.metaKey) return false
     const target = event.target
     if (target instanceof Element && target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), dialog, [role="dialog"], [role="alertdialog"]')) return false
-    return shortcutActionFor(snapshot.settings.shortcuts, event.code) === 'autoAlign'
+    const isStandaloneCtrl = isControlShortcutCode(event.code) && !event.shiftKey
+    if (event.ctrlKey && !isStandaloneCtrl) return false
+    const action = shortcutActionFor(snapshot.settings.shortcuts, event.code)
+    return action === 'autoAlign' || action === 'togglePreview'
   }
   // The drawer is the room's chat; with no room there is nothing to hold it open for.
   const hasRoom = snapshot.danmaku.connected || snapshot.danmaku.room !== null || platformRooms.hasBilibili || restrictedChatSources.length > 0
@@ -441,16 +449,14 @@ function StudioView({ settingsAt, setSettingsAt }: {
   }, [mainRole, mainStatus, officialFallback, otherRole, otherStatus, previewHiddenByRole.official, session, snapshot.qualityBusy.official])
 
   useEffect(() => {
-    const onKey = (event: KeyboardEvent): void => {
-      if (!session.settings.shortcutsEnabled || embeddedLogin || event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey) return
-      const target = event.target
-      if (target instanceof Element && target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), dialog, [role="dialog"], [role="alertdialog"]')) return
-      const { shortcuts, smallStepSeconds, largeStepSeconds } = session.settings
-      const action = shortcutActionFor(shortcuts, event.code)
-      if (!action) return
-      event.preventDefault()
-      const step = nudgeStepFor(event.shiftKey, smallStepSeconds, largeStepSeconds)
-      const seekStep = event.shiftKey ? SEEK_SHORTCUT_STEPS.shift : SEEK_SHORTCUT_STEPS.normal
+    let pendingCtrl: { code: string; action: ShortcutAction } | null = null
+    const cancelPendingCtrl = (): void => { pendingCtrl = null }
+    const isBlockedTarget = (target: EventTarget | null): boolean =>
+      target instanceof Element && Boolean(target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), dialog, [role="dialog"], [role="alertdialog"]'))
+    const runAction = (action: ShortcutAction, shiftKey: boolean): void => {
+      const { smallStepSeconds, largeStepSeconds } = session.settings
+      const step = nudgeStepFor(shiftKey, smallStepSeconds, largeStepSeconds)
+      const seekStep = shiftKey ? SEEK_SHORTCUT_STEPS.shift : SEEK_SHORTCUT_STEPS.normal
       const seek = (seconds: number): void => {
         const role = session.snapshot.mainRole
         if (session.snapshot.media[role].status !== 'empty') void session.seekPlayback(role, seconds)
@@ -462,14 +468,52 @@ function StudioView({ settingsAt, setSettingsAt }: {
         case 'nudgeBack': nudge('late', step); break
         case 'nudgeForward': nudge('early', step); break
         case 'autoAlign': startAutoAlign(session); break
+        case 'togglePreview': toggleOtherPreview(); break
         case 'toggleDanmaku': session.updateDanmakuSettings({ enabled: !session.settings.danmaku.enabled }); break
         case 'toggleSidebar': setChat(!session.settings.sidebarVisible); break
         case 'toggleFullscreen': fullscreen.toggle(); break
       }
     }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [embeddedLogin, fullscreen, nudge, session, setChat])
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (pendingCtrl) {
+        if (event.code === pendingCtrl.code && event.repeat) return
+        if (event.code !== pendingCtrl.code) pendingCtrl = null
+      }
+      if (isControlShortcutCode(event.code)) {
+        // Standalone Ctrl triggers on keyup so Ctrl+C / Ctrl+wheel chords never fire it.
+        if (!session.settings.shortcutsEnabled || embeddedLogin || event.defaultPrevented || event.altKey || event.metaKey || event.shiftKey || event.repeat || isBlockedTarget(event.target)) return
+        const action = shortcutActionFor(session.settings.shortcuts, event.code)
+        if (action) pendingCtrl = { code: event.code, action }
+        return
+      }
+      if (!session.settings.shortcutsEnabled || embeddedLogin || event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey || isBlockedTarget(event.target)) return
+      const action = shortcutActionFor(session.settings.shortcuts, event.code)
+      if (!action) return
+      event.preventDefault()
+      runAction(action, event.shiftKey)
+    }
+    const onKeyUp = (event: KeyboardEvent): void => {
+      const pending = pendingCtrl
+      if (!pending) return
+      pendingCtrl = null
+      if (event.code !== pending.code || !session.settings.shortcutsEnabled || embeddedLogin || event.defaultPrevented || event.altKey || event.metaKey || event.shiftKey || isBlockedTarget(event.target)) return
+      runAction(pending.action, false)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('keyup', onKeyUp)
+    window.addEventListener('pointerdown', cancelPendingCtrl, true)
+    window.addEventListener('wheel', cancelPendingCtrl, { capture: true, passive: true })
+    window.addEventListener('blur', cancelPendingCtrl)
+    document.addEventListener('visibilitychange', cancelPendingCtrl)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keyup', onKeyUp)
+      window.removeEventListener('pointerdown', cancelPendingCtrl, true)
+      window.removeEventListener('wheel', cancelPendingCtrl, true)
+      window.removeEventListener('blur', cancelPendingCtrl)
+      document.removeEventListener('visibilitychange', cancelPendingCtrl)
+    }
+  }, [embeddedLogin, fullscreen, nudge, session, setChat, toggleOtherPreview])
 
   useEffect(() => {
     const ignoreFiles = (event: DragEvent): void => {
@@ -497,7 +541,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
             if (onChrome && !(event.target instanceof Element && event.target.closest('.topbar, .dock'))) setOnChrome(false)
             chrome.handlers.onPointerMove()
           }}
-          onKeyDown={(event) => { if (!isSilentAlignKey(event)) chrome.handlers.onKeyDown() }}>
+          onKeyDown={(event) => { if (!isSilentShortcutKey(event)) chrome.handlers.onKeyDown() }}>
           <header className="topbar" ref={topbar} {...chromeHover}>
             <div className="topbar-sources">
               <button type="button" className="icon-btn glass small" aria-label="解说收藏" title="解说收藏" onClick={() => setFavorites(true)}><Icon name="star" /></button>
@@ -599,6 +643,22 @@ function StudioView({ settingsAt, setSettingsAt }: {
               </div>
               <div className="dock-right">
                 <QualityMenu />
+                {otherMedia.status !== 'empty' && (
+                  <button
+                    type="button"
+                    className={`icon-btn ${!previewHidden ? 'is-on' : ''}`.trim()}
+                    onClick={toggleOtherPreview}
+                    aria-pressed={!previewHidden}
+                    aria-label={previewHidden ? `显示${ROLE_LABEL[otherRole]}小画面` : `隐藏${ROLE_LABEL[otherRole]}小画面`}
+                    title={shortcutTitle(
+                      previewHidden ? `显示${ROLE_LABEL[otherRole]}小画面` : `隐藏${ROLE_LABEL[otherRole]}小画面`,
+                      snapshot.settings.shortcuts.togglePreview,
+                      snapshot.settings.shortcutsEnabled,
+                    )}
+                  >
+                    <Icon name="subscreen" />
+                  </button>
+                )}
                 <CameraButton camera={camera} onFrame={() => setFraming(true)} upscale={cameraUpscale} stageRef={primary} />
                 <CaptureControls source={() => session.engine.element(session.snapshot.mainRole)} />
                 <PipButton />

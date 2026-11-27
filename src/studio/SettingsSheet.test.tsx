@@ -108,6 +108,7 @@ describe('player shortcut settings', () => {
     const expected = [
       ['播放／暂停', '空格'], ['主画面后退', '←'], ['主画面前进', '→'],
       ['回退画面', ',', '['], ['回退解说', '.', ']'], ['自动对齐', 'A'],
+      ['显示／隐藏小画面', '左 Ctrl', '右 Ctrl'],
       ['开关弹幕', 'D'], ['展开／收起弹幕栏', 'C'], ['全屏', 'F'],
     ] as const
     expect(screen.getAllByRole('rowheader').map(header => header.textContent)).toEqual(expected.map(([action]) => action))
@@ -134,7 +135,7 @@ describe('player shortcut settings', () => {
     expect(button).toHaveFocus()
     for (const key of [
       { code: 'Tab' }, { code: 'Enter' }, { code: 'NumpadEnter' }, { code: 'ShiftLeft' },
-      { code: 'ControlRight' }, { code: 'AltLeft' }, { code: 'MetaRight' }, { code: 'Unidentified' },
+      { code: 'AltRight' }, { code: 'AltLeft' }, { code: 'MetaRight' }, { code: 'Unidentified' },
       { code: 'KeyK', ctrlKey: true }, { code: 'KeyK', altKey: true },
       { code: 'KeyK', metaKey: true }, { code: 'KeyK', shiftKey: true },
     ]) {

@@ -409,6 +409,61 @@ describe('the studio', () => {
     expect(screen.queryByRole('button', showPreview)).not.toBeInTheDocument()
   })
 
+  it('toggles the secondary stream preview from the dock button and standalone Ctrl tap without firing on Ctrl chords', async () => {
+    const session = makeSession()
+    await session.loadSource('official', { kind: 'test', url: '/test-sources/official.mp4', input: 'official', label: 'official', loop: true, viaProxy: false, platform: 'test' })
+    session.flush()
+    renderStudio(session)
+    await flush()
+
+    // With only one source loaded, no dock preview toggle is offered.
+    expect(screen.queryByRole('button', { name: /小画面/ })).not.toBeInTheDocument()
+
+    await act(async () => {
+      await session.loadSource('commentary', { kind: 'test', url: '/test-sources/commentary.mp4', input: 'commentary', label: 'commentary', loop: true, viaProxy: false, platform: 'test' })
+      session.flush()
+    })
+
+    const showCommentary = screen.getByRole('button', { name: '显示解说小画面' })
+    expect(showCommentary).toHaveAttribute('aria-pressed', 'false')
+    expect(showCommentary).toHaveAttribute('title', '显示解说小画面（Ctrl）')
+
+    fireEvent.click(showCommentary)
+    expect(screen.getByRole('button', { name: '将解说切换为主画面' })).toBeVisible()
+    const hideCommentary = screen.getByRole('button', { name: '隐藏解说小画面' })
+    expect(hideCommentary).toHaveAttribute('aria-pressed', 'true')
+
+    // Standalone Ctrl tap hides then shows the commentary preview.
+    fireEvent.keyDown(window, { code: 'ControlLeft', key: 'Control', ctrlKey: true })
+    expect(screen.getByRole('button', { name: '将解说切换为主画面' })).toBeVisible()
+    fireEvent.keyUp(window, { code: 'ControlLeft', key: 'Control' })
+    expect(screen.queryByRole('button', { name: '将解说切换为主画面' })).not.toBeInTheDocument()
+
+    // Ctrl+C chord cancels the pending tap and must not toggle the preview.
+    fireEvent.keyDown(window, { code: 'ControlLeft', key: 'Control', ctrlKey: true })
+    fireEvent.keyDown(window, { code: 'KeyC', key: 'c', ctrlKey: true })
+    fireEvent.keyUp(window, { code: 'KeyC', key: 'c', ctrlKey: true })
+    fireEvent.keyUp(window, { code: 'ControlLeft', key: 'Control' })
+    expect(screen.queryByRole('button', { name: '将解说切换为主画面' })).not.toBeInTheDocument()
+
+    // Right Ctrl tap reveals the commentary preview again.
+    fireEvent.keyDown(window, { code: 'ControlRight', key: 'Control', ctrlKey: true })
+    fireEvent.keyUp(window, { code: 'ControlRight', key: 'Control' })
+    expect(screen.getByRole('button', { name: '将解说切换为主画面' })).toBeVisible()
+
+    // Swapping mainRole retargets both the dock button and Ctrl to the official stream preview.
+    await act(async () => session.setMainRole('commentary'))
+    const hideOfficial = screen.getByRole('button', { name: '隐藏画面小画面' })
+    expect(hideOfficial).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.click(hideOfficial)
+    expect(screen.queryByRole('button', { name: '将画面切换为主画面' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '显示画面小画面' })).toHaveAttribute('aria-pressed', 'false')
+
+    fireEvent.keyDown(window, { code: 'ControlLeft', key: 'Control', ctrlKey: true })
+    fireEvent.keyUp(window, { code: 'ControlLeft', key: 'Control' })
+    expect(screen.getByRole('button', { name: '将画面切换为主画面' })).toBeVisible()
+  })
+
   it('can be skipped into an empty player, with a way back to adding sources', async () => {
     renderStudio(makeSession())
     await flush()

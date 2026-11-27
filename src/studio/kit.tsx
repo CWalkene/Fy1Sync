@@ -360,6 +360,7 @@ const PATHS = {
   back: <path d="m14.5 6-6 6 6 6" />,
   forward: <path d="m9.5 6 6 6-6 6" />,
   pip: <><rect x="3.5" y="5" width="17" height="14" rx="1.5" /><rect x="12" y="11.5" width="6.5" height="5" rx="0.8" fill="currentColor" stroke="none" /></>,
+  subscreen: <><path d="M18.5 10V6.5A1.5 1.5 0 0 0 17 5H5A1.5 1.5 0 0 0 3.5 6.5v8A1.5 1.5 0 0 0 5 16h4.5" /><rect x="11.5" y="12" width="9" height="7" rx="1.3" /></>,
   camera: <><path d="M4.5 8h3l1.5-2.5h6L16.5 8h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-15a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1Z" /><circle cx="12" cy="13.2" r="3.3" /></>,
   record: <><circle cx="12" cy="12" r="8" /><circle cx="12" cy="12" r="3.6" fill="currentColor" stroke="none" /></>,
   plus: <path d="M12 5v14M5 12h14" />,

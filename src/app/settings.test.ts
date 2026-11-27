@@ -35,7 +35,8 @@ describe('mergeSettings', () => {
     expect(loadSettings(fakeStorage()).shortcuts).toEqual({
       togglePlayback: ['Space'], seekBack: ['ArrowLeft'], seekForward: ['ArrowRight'],
       nudgeBack: ['Comma', 'BracketLeft'], nudgeForward: ['Period', 'BracketRight'],
-      autoAlign: ['KeyA'], toggleDanmaku: ['KeyD'], toggleSidebar: ['KeyC'], toggleFullscreen: ['KeyF'],
+      autoAlign: ['KeyA'], togglePreview: ['ControlLeft', 'ControlRight'],
+      toggleDanmaku: ['KeyD'], toggleSidebar: ['KeyC'], toggleFullscreen: ['KeyF'],
     })
   })
 
@@ -52,7 +53,7 @@ describe('mergeSettings', () => {
 
   it('falls back for malformed shortcuts without creating duplicate ownership', () => {
     for (const toggleDanmaku of [null, 'KeyD', [5], ['Unidentified'], ['KeyAA'], ['Ctrl+KeyD'],
-      ['Escape'], ['Tab'], ['Enter'], ['NumpadEnter'], ['ShiftLeft'], ['AltRight'], ['ControlLeft'], ['MetaRight'],
+      ['Escape'], ['Tab'], ['Enter'], ['NumpadEnter'], ['ShiftLeft'], ['AltRight'], ['MetaRight'],
       ['KeyJ', 'KeyJ'], ['KeyJ', 'KeyK', 'KeyL']]) {
       const storage = fakeStorage(JSON.stringify({ shortcuts: { toggleDanmaku, seekForward: ['KeyV'], unknown: ['KeyG'] } }))
       expect(loadSettings(storage).shortcuts).toEqual({ ...DEFAULT_SETTINGS.shortcuts, seekForward: ['KeyV'] })

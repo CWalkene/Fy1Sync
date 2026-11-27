@@ -5,6 +5,7 @@ export const SHORTCUT_LABELS = {
   nudgeBack: '回退画面',
   nudgeForward: '回退解说',
   autoAlign: '自动对齐',
+  togglePreview: '显示／隐藏小画面',
   toggleDanmaku: '开关弹幕',
   toggleSidebar: '展开／收起弹幕栏',
   toggleFullscreen: '全屏',
@@ -24,6 +25,7 @@ export const DEFAULT_SHORTCUTS: ShortcutBindings = {
   nudgeBack: ['Comma', 'BracketLeft'],
   nudgeForward: ['Period', 'BracketRight'],
   autoAlign: ['KeyA'],
+  togglePreview: ['ControlLeft', 'ControlRight'],
   toggleDanmaku: ['KeyD'],
   toggleSidebar: ['KeyC'],
   toggleFullscreen: ['KeyF'],
@@ -31,6 +33,7 @@ export const DEFAULT_SHORTCUTS: ShortcutBindings = {
 
 const KEY_LABELS: Readonly<Record<string, string>> = {
   Space: '空格', ArrowLeft: '←', ArrowRight: '→', ArrowUp: '↑', ArrowDown: '↓',
+  ControlLeft: '左 Ctrl', ControlRight: '右 Ctrl',
   Backspace: '退格', Delete: 'Delete', Insert: 'Insert', Home: 'Home', End: 'End',
   PageUp: 'Page Up', PageDown: 'Page Down', ContextMenu: '菜单键', Pause: 'Pause', PrintScreen: 'Print Screen',
   Backquote: '`', Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']', Backslash: '\\',
@@ -39,6 +42,10 @@ const KEY_LABELS: Readonly<Record<string, string>> = {
   Convert: '转换', NonConvert: '无转换', KanaMode: '假名',
   NumpadAdd: '小键盘 +', NumpadSubtract: '小键盘 -', NumpadMultiply: '小键盘 *', NumpadDivide: '小键盘 /',
   NumpadDecimal: '小键盘 .', NumpadComma: '小键盘 ,', NumpadEqual: '小键盘 =',
+}
+
+export function isControlShortcutCode(code: string): boolean {
+  return code === 'ControlLeft' || code === 'ControlRight'
 }
 
 export function isShortcutCode(value: unknown): value is string {
@@ -53,7 +60,11 @@ export function shortcutKeyLabel(code: string): string {
 }
 
 export function shortcutTitle(title: string, codes: readonly string[], enabled = true): string {
-  return enabled && codes.length ? `${title}（${codes.map(shortcutKeyLabel).join('、')}）` : title
+  if (!enabled || !codes.length) return title
+  const label = codes.length === 2 && codes.includes('ControlLeft') && codes.includes('ControlRight')
+    ? 'Ctrl'
+    : codes.map(shortcutKeyLabel).join('、')
+  return `${title}（${label}）`
 }
 
 export function shortcutActionFor(bindings: ShortcutBindings, code: string): ShortcutAction | undefined {

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import {
-  DEFAULT_SHORTCUTS, isShortcutCode, MAX_SHORTCUT_KEYS, SEEK_SHORTCUT_STEPS, SHORTCUT_ACTIONS,
+  DEFAULT_SHORTCUTS, isControlShortcutCode, isShortcutCode, MAX_SHORTCUT_KEYS, SEEK_SHORTCUT_STEPS, SHORTCUT_ACTIONS,
   SHORTCUT_LABELS, shortcutActionFor, shortcutKeyLabel, type ShortcutAction,
 } from '../app/shortcuts'
 import { Icon, Switch } from './kit'
@@ -46,7 +46,8 @@ export function ShortcutSettings(): React.ReactNode {
       if (event.code === 'Tab' || event.key === 'Tab') return
       event.preventDefault()
       if (event.repeat) return
-      if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || !isShortcutCode(event.code)) {
+      const isStandaloneCtrl = isControlShortcutCode(event.code) && !event.altKey && !event.metaKey && !event.shiftKey
+      if ((!isStandaloneCtrl && event.ctrlKey) || event.altKey || event.metaKey || event.shiftKey || !isShortcutCode(event.code)) {
         setEdit({ ...edit, error: '不能绑定此按键，请按单个非保留按键' })
         return
       }

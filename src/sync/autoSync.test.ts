@@ -1117,3 +1117,63 @@ describe('AutoSyncController buffer limits', () => {
     expect(fixture.positions.official).toBe(0)
   })
 })
+
+describe('AutoSyncController live forward catch-up and anchor role', () => {
+  function liveForwardFixture(residual: number, ceilings: { official: number; commentary: number }) {
+    const fixture = makeDeps({}, {
+      officialWallOffsetMs: residual < 0 ? Math.abs(residual) * 1000 : 0,
+      commentaryWallOffsetMs: residual > 0 ? residual * 1000 : 0,
+      positions: { official: 500, commentary: 500 },
+    })
+    const manualSeeks: Array<{ role: SourceRole; to: number }> = []
+    fixture.deps.snapshot = (role) => ({
+      role,
+      ready: true,
+      currentTime: fixture.positions[role],
+      timebase: { kind: 'live', seekableStart: 400, seekableEnd: 520 },
+    })
+    fixture.deps.liveForwardCeiling = (role) => ceilings[role]
+    fixture.deps.seekManual = async (role, target) => {
+      manualSeeks.push({ role, to: target })
+      return fixture.deps.seek(role, target)
+    }
+    return { ...fixture, manualSeeks }
+  }
+
+  it('advances a lagging live official stream forward instead of rewinding commentary', async () => {
+    const fixture = liveForwardFixture(-5, { official: 510, commentary: 500 })
+    const result = await new AutoSyncController(fixture.deps).run(applied)
+    expect(result.phase).toBe('done')
+    expect(result.divergence).toBe(0)
+    expect(fixture.seeks).toEqual([{ role: 'official', to: 505 }])
+    expect(result.appliedRewind).toEqual({ official: 0, commentary: 0 })
+  })
+
+  it('keeps commentary uninterrupted when anchored in fallback recovery and avoids manual pair-holding seeks', async () => {
+    const fixture = liveForwardFixture(-6, { official: 510, commentary: 500 })
+    const result = await new AutoSyncController(fixture.deps).run(applied, 'manual', {
+      anchorRole: 'commentary',
+      holdPair: false,
+    })
+    expect(result.phase).toBe('done')
+    expect(result.divergence).toBe(0)
+    expect(fixture.manualSeeks).toEqual([])
+    expect(fixture.seeks).toEqual([{ role: 'official', to: 506 }])
+    expect(result.appliedRewind).toEqual({ official: 0, commentary: 0 })
+  })
+
+  it('advances official as far as buffered without rewinding anchored commentary when official source is slower', async () => {
+    const fixture = liveForwardFixture(-8, { official: 503, commentary: 500 })
+    const result = await new AutoSyncController(fixture.deps).run(applied, 'manual', {
+      anchorRole: 'commentary',
+      holdPair: false,
+    })
+    expect(result.phase).toBe('failed')
+    expect(result.failure?.kind).toBe('buffer-limit')
+    expect(fixture.manualSeeks).toEqual([])
+    expect(fixture.seeks).toEqual([{ role: 'official', to: 503 }])
+    expect(fixture.positions.commentary).toBe(500)
+    expect(result.plan?.requestedOffset).toBe(0)
+    expect(result.appliedRewind).toEqual({ official: 0, commentary: 0 })
+  })
+})

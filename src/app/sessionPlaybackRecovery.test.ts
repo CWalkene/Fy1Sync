@@ -544,4 +544,97 @@ describe('staged live official recovery pipeline', () => {
     expect(vO.playbackRate).toBe(1)
     expect(h.session.flush().playbackRecovery).toEqual({ kind: 'stall', driftSeconds: 2 })
   })
+
+  it('catches stalled official up to its prior aligned position without overshooting to live edge', async () => {
+    const h = await liveHarness()
+    // Prior alignment holds official 12s behind live edge (e.g. overseas feed faster than commentary).
+    await h.session.applyOffset(12)
+    await tick()
+    const vO = h.session.engine.element('official')
+    primeMediaElement(vO, { duration: Infinity, currentTime: 118, seekableStart: 0, seekableEnd: h.getSeekableEndO() })
+    const seekSpy = vi.spyOn(h.session.engine, 'seek')
+
+    h.session.setMainRole('commentary')
+    h.session.beginOfficialFallbackRecovery()
+
+    await h.step(0.5, 0.5)
+    await h.step(0.5, 0.5)
+    await h.step(0.5, 0.5)
+    await tick()
+
+    expect(seekSpy).toHaveBeenCalledTimes(1)
+    expect(seekSpy.mock.calls[0]![0]).toBe('official')
+    const landed = seekSpy.mock.calls[0]![1]
+    // Lands ~16s behind seekableEnd (4s recovery margin + 12s prior official delay) instead of jumping to -4s.
+    expect(h.getSeekableEndO() - landed).toBeCloseTo(16, 1)
+    expect(h.session.flush().appliedRewind.official).toBeCloseTo(12, 1)
+  })
+
+  it('syncs recovered fallback official forward without pausing or rewinding commentary', async () => {
+    const instances = hlsFixture()
+    let measuredCalls = 0
+    const measureFrames = async (request: FrameMeasureRequest): Promise<FrameMeasurement> => {
+      measuredCalls++
+      const vO = session.engine.element('official')
+      const vC = session.engine.element('commentary')
+      // Same match event sits at equal PTS on both streams; official starts 4s behind commentary.
+      const residual = request.fresh ? vO.currentTime - vC.currentTime : vO.currentTime - vC.currentTime
+      const total = request.appliedOffsetSeconds + residual
+      return {
+        samples: { official: 24, commentary: 24 },
+        estimate: {
+          status: 'ok',
+          residualSeconds: Math.round(residual * 1000) / 1000,
+          totalOffsetSeconds: Math.round(total * 1000) / 1000,
+          direction: Math.abs(total) <= 0.1 ? 'none' : total > 0 ? 'official' : 'commentary',
+          rewindSeconds: Math.abs(total) <= 0.1 ? 0 : Math.round(Math.abs(total) * 1000) / 1000,
+          confidence: 0.96,
+          officialAnchorSpread: 0.01,
+          commentaryAnchorSpread: 0.01,
+          officialEvents: 24,
+          commentaryEvents: 24,
+        },
+      }
+    }
+    const session = new Session({ measureFrames })
+    sessions.push(session)
+    await session.loadSource('official', { ...source, kind: 'hls', url: '/buffer/official/index.m3u8' })
+    await session.loadSource('commentary', { ...source, kind: 'hls', url: '/live/commentary.m3u8' })
+    primeMediaElement(session.engine.element('official'), { duration: Infinity, currentTime: 141, seekableStart: 0, seekableEnd: 150 })
+    primeMediaElement(session.engine.element('commentary'), { duration: Infinity, currentTime: 145, seekableStart: 0, seekableEnd: 150 })
+    instances[0]!.liveSyncPosition = 146
+    instances[1]!.liveSyncPosition = 146
+    await session.setPlaying(true)
+    vi.spyOn(session.autoSync as unknown as { sleep(ms: number): Promise<void> }, 'sleep').mockImplementation(async ms => {
+      for (const role of ['official', 'commentary'] as const) {
+        const video = session.engine.element(role)
+        primeMediaElement(video, { duration: Infinity, currentTime: video.currentTime + ms / 1000 * video.playbackRate, seekableStart: 0, seekableEnd: 160 })
+      }
+    })
+
+    const commentaryPause = vi.spyOn(session.engine.element('commentary'), 'pause')
+    const seekSpy = vi.spyOn(session.engine, 'seek')
+    session.setMainRole('commentary')
+    session.beginOfficialFallbackRecovery()
+
+    const result = await session.syncNow({ silentSuccess: true })
+    expect(measuredCalls).toBeGreaterThanOrEqual(2)
+    expect(result.phase).toBe('done')
+    expect(commentaryPause).not.toHaveBeenCalled()
+    expect(seekSpy.mock.calls.every(([role]) => role === 'official')).toBe(true)
+    expect(session.engine.element('official').currentTime).toBeGreaterThanOrEqual(session.engine.element('commentary').currentTime - 0.2)
+    expect(session.flush().appliedRewind).toEqual({ official: 0, commentary: 0 })
+  })
+
+  it('clears stale applied rewind when a local buffer stream revives back at the live edge', async () => {
+    const h = await liveHarness({ localBuffer: true })
+    await h.session.applyOffset(10)
+    expect(h.session.flush().appliedRewind.official).toBeCloseTo(10, 1)
+
+    const descriptor = h.session.snapshot.media.official.descriptor!
+    await (h.session as unknown as { reviveLocalBuffer(role: 'official', d: typeof descriptor): Promise<void> })
+      .reviveLocalBuffer('official', descriptor)
+    expect(h.session.flush().appliedRewind.official).toBe(0)
+    expect(h.session.flush().requestedOffsetSeconds).toBe(0)
+  })
 })

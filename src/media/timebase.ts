@@ -104,7 +104,7 @@ export const LIVE_SYNC_MARGIN_SECONDS = 0.5
 /** Safety margin reserved behind live edge when catching up after a stall or reconnect. */
 export const LIVE_RECOVERY_SAFETY_MARGIN_SECONDS = 4
 /** Lag behind the recovery live target that triggers an automatic catch-up seek. */
-export const LIVE_RECOVERY_CATCHUP_THRESHOLD_SECONDS = 3
+export const LIVE_RECOVERY_CATCHUP_THRESHOLD_SECONDS = 1.5
 /** Gaps up to this threshold catch up smoothly via playbackRate instead of flushing the decoder. */
 export const LIVE_SMOOTH_CATCHUP_MAX_SECONDS = 5
 /** Playback rate used during smooth live catch-up. */
@@ -176,10 +176,16 @@ export function recoveryLiveTarget(timebase: Timebase, options: LiveSyncTargetOp
   let target: number
   if (options.localBuffer) {
     target = safeEdge
-  } else if (options.livePosition != null && Number.isFinite(options.livePosition)) {
-    target = Math.min(options.livePosition, safeEdge)
   } else {
-    target = safeEdge
+    const hasBuffered = options.bufferedEnd != null && Number.isFinite(options.bufferedEnd)
+      && options.bufferedEnd > seekableStart
+    const bufferedSafe = hasBuffered ? Math.min(safeEdge, options.bufferedEnd! - margin) : null
+    if (options.livePosition != null && Number.isFinite(options.livePosition)) {
+      const liveSafe = Math.min(options.livePosition, safeEdge)
+      target = bufferedSafe !== null ? Math.max(liveSafe, bufferedSafe) : liveSafe
+    } else {
+      target = safeEdge
+    }
   }
 
   const bounded = Math.max(seekableStart, Math.min(seekableEnd, target))

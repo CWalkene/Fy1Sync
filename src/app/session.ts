@@ -28,7 +28,7 @@ import {
 } from '../core/syncPlan'
 import { MediaEngine, type EngineState } from '../media/mediaEngine'
 import type { ActiveProfile } from '../core/activeProfile'
-import { AutoSyncController, type AutoSyncPhase, type AutoSyncRunResult } from '../sync/autoSync'
+import { AutoSyncController, type AutoSyncPhase, type AutoSyncRunOptions, type AutoSyncRunResult } from '../sync/autoSync'
 import { PlaybackRateArbiter } from '../sync/playbackRateArbiter'
 import { FrameHashSampler, type FrameMeasureRequest, type FrameMeasurement } from '../sync/frameHashSampler'
 import type { HashFrame, HashMatch } from '../sync/frameHashCore.mjs'
@@ -228,7 +228,7 @@ const OFFICIAL_RECOVERY_STABLE_MS = 3_000
 const OFFICIAL_RECOVERY_MIN_BUFFERED_AHEAD_SECONDS = 2.5
 const OFFICIAL_RECOVERY_BUFFER_FALLBACK_MS = 10_000
 const OFFICIAL_RECOVERY_CATCHUP_WINDOW_MS = 60_000
-const OFFICIAL_RECOVERY_MAX_CATCHUPS = 2
+const OFFICIAL_RECOVERY_MAX_CATCHUPS = 4
 const OFFICIAL_RECOVERY_MIN_PROGRESS_SECONDS = 0.1
 const COMMENTARY_SMOOTH_CATCHUP_MIN_LAG_SECONDS = 1.5
 const LIVE_CATCHUP_MAX_DURATION_MS = 26_000
@@ -411,6 +411,7 @@ export class Session {
           this.requestedOffset = offsetFromRewind(rewind)
           this.notify()
         },
+        liveForwardCeiling: role => this.roleLiveTarget(role),
         now: this.now,
         readingClock: options.readingClock ?? (() => performance.now()),
       },
@@ -468,8 +469,8 @@ export class Session {
       }
       if ((phase === 'done' || phase === 'failed') && result?.plan && result.appliedRewind && result.failure?.kind !== 'cancelled') {
         this.planValue = result.plan
-        this.requestedOffset = result.failure?.kind === 'buffer-limit' && result.estimate
-          ? result.estimate.totalOffsetSeconds : offsetFromRewind(this.applied)
+        this.requestedOffset = result.failure?.kind === 'buffer-limit'
+          ? result.plan.requestedOffset : offsetFromRewind(this.applied)
       }
       this.notify()
     })
@@ -792,6 +793,8 @@ export class Session {
     try {
       await this.engine.load(role, descriptor)
       if (this.disposed || generation !== this.sourceGeneration[role]) return
+      this.applied = { ...this.applied, [role]: 0 }
+      this.requestedOffset = offsetFromRewind(this.applied)
       this.applyAudioSettings()
       if (shouldPlay && this.engine.getState()[role].status !== 'error') {
         await this.engine.element(role).play().catch(() => {})
@@ -2067,7 +2070,9 @@ export class Session {
     this.notify()
     if (this.autoSync.isRunning) return
     this.startScheduler()
-    void this.executeSync(false)
+    void this.executeSync(false, this.mainRoleValue === 'commentary' && info.role === 'official'
+      ? { anchorRole: 'commentary', holdPair: false }
+      : undefined)
   }
 
   private cancelStreamRecovery(clearPrompt: boolean): void {
@@ -2176,19 +2181,38 @@ export class Session {
       return
     }
 
-    const shouldSeek = canCatchup && target !== null
-      && (lag > LIVE_RECOVERY_CATCHUP_THRESHOLD_SECONDS || (pipeline.forceCatchup && lag > 0.5))
+    const safeLiveTarget = target
+    let officialTarget = safeLiveTarget
+    let appliedAfterSeek = 0
+    if (safeLiveTarget !== null && snap && !pipeline.forceCatchup && pipeline.kind === 'stall'
+      && this.applied.official > 0 && this.engine.getState().commentary.status !== 'empty') {
+      // Preserve prior official delay relative to the safe live edge so recovery catches up
+      // directly toward the aligned position instead of overshooting live and rewinding again.
+      const range = seekableRange(snap.timebase)
+      const alignedTarget = Math.max(range.start, safeLiveTarget - this.applied.official)
+      officialTarget = Math.max(snap.currentTime, Math.min(safeLiveTarget, alignedTarget))
+      appliedAfterSeek = Math.max(0, Math.round((safeLiveTarget - officialTarget) * 1000) / 1000)
+    }
+    const officialLag = snap && officialTarget !== null ? officialTarget - snap.currentTime : 0
 
-    if (!shouldSeek) {
+    const shouldSeek = canCatchup && officialTarget !== null
+      && (officialLag > LIVE_RECOVERY_CATCHUP_THRESHOLD_SECONDS || (pipeline.forceCatchup && officialLag > 0.5))
+
+    if (!shouldSeek || officialTarget === null) {
       pipeline.forceCatchup = false
       this.enterStreamStabilizing(pipeline)
       return
     }
 
-    this.startStreamRecoverySeek(pipeline, target, now)
+    this.startStreamRecoverySeek(pipeline, officialTarget, now, appliedAfterSeek)
   }
 
-  private startStreamRecoverySeek(pipeline: StreamRecoveryPipeline, target: number, now: number): void {
+  private startStreamRecoverySeek(
+    pipeline: StreamRecoveryPipeline,
+    target: number,
+    now: number,
+    appliedAfterSeek = 0,
+  ): void {
     const role = pipeline.role
     this.recoveryCatchupTimestamps[role].push(now)
     pipeline.phase = 'catching-up'
@@ -2198,7 +2222,7 @@ export class Session {
     this.streamRecoverySeekingRole = role
     this.playbackRecovery = { kind: pipeline.kind, driftSeconds: pipeline.driftSeconds, phase: 'catching-up', role }
     this.notify()
-    void this.performStreamRecoverySeek(pipeline, target, pipeline.generation, token)
+    void this.performStreamRecoverySeek(pipeline, target, pipeline.generation, token, appliedAfterSeek)
   }
 
   private performStreamRecoverySeek(
@@ -2206,6 +2230,7 @@ export class Session {
     target: number,
     generation: number,
     token: number,
+    appliedAfterSeek = 0,
   ): Promise<void> {
     const role = pipeline.role
     const operation = this.playbackDrain.then(async () => {
@@ -2223,7 +2248,7 @@ export class Session {
       }
       if (this.disposed || this.streamRecovery !== pipeline || pipeline.catchupToken !== token
         || this.sourceGeneration[role] !== generation) return
-      this.applied = { ...this.applied, [role]: 0 }
+      this.applied = { ...this.applied, [role]: appliedAfterSeek }
       this.requestedOffset = offsetFromRewind(this.applied)
       if (role === 'commentary') {
         const commentary = this.engine.snapshot('commentary')
@@ -2534,12 +2559,25 @@ export class Session {
     return result
   }
 
-  async syncNow(options?: { silentSuccess?: boolean }): Promise<AutoSyncRunResult> {
+  async syncNow(options?: {
+    silentSuccess?: boolean
+    silentFailure?: boolean
+    anchorRole?: SourceRole
+    holdPair?: boolean
+  }): Promise<AutoSyncRunResult> {
     return this.executeSync(true, options)
   }
 
   /** Recovery shares the controller's scheduler gate, without granting authorization. */
-  private async executeSync(authorize: boolean, options?: { silentSuccess?: boolean }): Promise<AutoSyncRunResult> {
+  private async executeSync(
+    authorize: boolean,
+    options?: {
+      silentSuccess?: boolean
+      silentFailure?: boolean
+      anchorRole?: SourceRole
+      holdPair?: boolean
+    },
+  ): Promise<AutoSyncRunResult> {
     if (!authorize && (!this.autoSync.autoApplyAuthorized || this.autoSync.isRunning)) {
       if (!this.autoSync.isRunning && this.playbackRecovery?.phase === 'syncing') {
         this.playbackRecovery = this.stripRecoveryPhase(this.playbackRecovery)
@@ -2548,6 +2586,16 @@ export class Session {
       return this.cancelledSyncResult()
     }
     this.cancelLiveCatchup(false)
+    const fallbackOfficialRecovery = this.mainRoleValue === 'commentary'
+      && Boolean(this.streamRecovery?.role === 'official' && this.streamRecovery.fallbackManaged)
+    const runOptions: AutoSyncRunOptions = {
+      ...(options?.anchorRole !== undefined
+        ? { anchorRole: options.anchorRole }
+        : fallbackOfficialRecovery ? { anchorRole: 'commentary' } : {}),
+      ...(options?.holdPair !== undefined
+        ? { holdPair: options.holdPair }
+        : fallbackOfficialRecovery ? { holdPair: false } : {}),
+    }
     if (authorize && this.streamRecovery) {
       this.streamRecovery = null
       ++this.streamRecoveryToken
@@ -2568,14 +2616,16 @@ export class Session {
       return this.cancelledSyncResult()
     }
     if (authorize) this.autoSync.authorize()
-    const result = await this.autoSync.run(this.applied, authorize ? 'manual' : 'silent')
+    const result = await this.autoSync.run(this.applied, authorize ? 'manual' : 'silent', runOptions)
     if (revision !== this.autoRequestRevision || this.disposed) return result
     if (result.appliedRewind || result.applied) {
       // The controller seeked through the engine, so the engine is authoritative for
       // where the sources ended up.
       this.applied = { ...(result.appliedRewind ?? result.plan?.rewindAfter ?? this.applied) }
-      this.requestedOffset = result.failure?.kind === 'buffer-limit' && result.estimate
-        ? result.estimate.totalOffsetSeconds : offsetFromRewind(this.applied)
+      this.requestedOffset = result.failure?.kind === 'buffer-limit' && result.plan
+        ? result.plan.requestedOffset
+        : result.failure?.kind === 'buffer-limit' && result.estimate
+          ? result.estimate.totalOffsetSeconds : offsetFromRewind(this.applied)
       this.planValue = result.plan
     }
     if (authorize) this.reportAutoResult(result, options)
@@ -2583,8 +2633,12 @@ export class Session {
     return result
   }
 
-  private reportAutoResult(result: AutoSyncRunResult, options?: { silentSuccess?: boolean }): void {
+  private reportAutoResult(
+    result: AutoSyncRunResult,
+    options?: { silentSuccess?: boolean; silentFailure?: boolean },
+  ): void {
     if (result.failure) {
+      if (options?.silentFailure) return
       this.notice(result.failure.kind === 'cancelled' ? 'info' : 'warn', result.failure.message, result.failure)
       return
     }

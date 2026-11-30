@@ -45,6 +45,7 @@ describe('where 回到直播 lands', () => {
   it('computes a conservative recovery live target that preserves safety margin and never rewinds', () => {
     expect(recoveryLiveTarget(live, { localBuffer: true, currentTime: 120 })).toBe(146)
     expect(recoveryLiveTarget(live, { localBuffer: false, livePosition: 143, currentTime: 120 })).toBe(143)
+    expect(recoveryLiveTarget(live, { localBuffer: false, livePosition: 132, bufferedEnd: 150, currentTime: 120 })).toBe(146)
     expect(recoveryLiveTarget(live, { localBuffer: false, livePosition: 149, currentTime: 120 })).toBe(146)
     expect(recoveryLiveTarget(live, { localBuffer: true, currentTime: 148 })).toBe(148)
     expect(recoveryLiveTarget({ kind: 'vod', duration: 600 }, { currentTime: 120 })).toBeNull()

@@ -128,7 +128,7 @@ describe('authenticated frontend activation', () => {
     expect(next.snapshot().staged).toBeNull()
   })
 
-  it.each(['pending', 'active'] as const)('boots the bundled split-window frontend with a higher-revision signed v3 release %s', async status => {
+  it.each(['pending', 'active'] as const)('boots the bundled v4 frontend with a higher-revision signed v3 release %s', async status => {
     const f = fixture()
     const options = { ...f.options, currentAppVersion: appPackage.version, bundledRevision: frontendBuild.revision }
     const openOld = () => new FrontendUpdates({ ...options, bridgeVersion: 3 })

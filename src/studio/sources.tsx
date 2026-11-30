@@ -15,7 +15,7 @@ import { parseSourceInput, PLATFORM_LABEL, toDescriptor } from '../core/mediaSou
 import { parseDouyinInput } from '../core/douyinInput'
 import { douyinDanmakuRoom, parseRoomInput, roomFromInput, type RoomPlatform } from '../core/sourceDanmaku'
 import { SOURCE_ROLES, type MediaDescriptor, type PlatformId, type SourceRole } from '../core/types'
-import { LAST_SOURCES_STORAGE_KEY, lastSource, loadLastSources, saveLastSources, type LastSources } from '../app/lastSources'
+import { lastSource, loadLastSources, saveLastSources, type LastSources } from '../app/lastSources'
 import type { LoginPlatform } from '../../electron/login'
 import { streamFailureHint } from '../../server/networkFailure'
 import { displayError, errorDetails, errorMessage, type ErrorDetails } from '../core/errorDetails'
@@ -120,17 +120,8 @@ export function sourceTitle(descriptor: MediaDescriptor): string {
   return `${platform} ${descriptor.label}`
 }
 
-export interface SlotMediaView {
-  status: 'empty' | 'loading' | 'ready' | 'error'
-  firstFrame: boolean
-  descriptor: MediaDescriptor | null
-  error?: { message: string; detail?: ErrorDetails } | null
-}
-
-export interface Loader {
+interface Loader {
   state: Record<SourceRole, RoleLoad>
-  /** Optional remote slot view supplied by the decoupled Start Menu window. */
-  slotMedia?: Record<SourceRole, SlotMediaView>
   previousSources: LastSources
   restoring: boolean
   restoreProblem: string | null
@@ -155,12 +146,11 @@ export interface Loader {
   disconnectRoom: () => void
 }
 
-export const LoaderContext = createContext<Loader | null>(null)
+const LoaderContext = createContext<Loader | null>(null)
 
-export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttaching }: {
+export function SourceLoaderProvider({ children, onOpenSettings }: {
   children: React.ReactNode
   onOpenSettings?: (target: SettingsTarget) => void
-  onSourceAttaching?: (role: SourceRole) => void
 }): React.ReactNode {
   const session = useSession()
   const [state, setState] = useState<Record<SourceRole, RoleLoad>>({ official: IDLE, commentary: IDLE })
@@ -194,17 +184,6 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
     setPreviousSources(next)
   }, [snapshot.media.official.status, snapshot.media.official.descriptor, snapshot.media.commentary.status, snapshot.media.commentary.descriptor])
 
-  useEffect(() => {
-    const onStorage = (event: StorageEvent): void => {
-      if (event.key !== LAST_SOURCES_STORAGE_KEY && event.key !== null) return
-      const loaded = loadLastSources()
-      previous.current = loaded
-      setPreviousSources(loaded)
-    }
-    window.addEventListener('storage', onStorage)
-    return () => window.removeEventListener('storage', onStorage)
-  }, [])
-
   const connectRoom = useCallback((next: string, name?: string) => { session.connectDanmaku(next, 'manual', name) }, [session])
   const disconnectRoom = useCallback(() => { session.disconnectDanmaku() }, [session])
 
@@ -233,7 +212,6 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
     loads.current[role] = request
     patch(role, { busy: true, problem: null, notes: [], login: null })
     try {
-      onSourceAttaching?.(role)
       const loading = session.loadSource(role, descriptor)
       const generation = session.sourceRevision(role)
       await loading
@@ -243,7 +221,7 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
       if (loads.current[role] === request) patch(role, { problem: displayError(error, '片源载入失败，请重试') })
       return false
     } finally { if (loads.current[role] === request) patch(role, { busy: false }) }
-  }, [finishAttachment, onSourceAttaching, patch, session])
+  }, [finishAttachment, patch, session])
 
   /**
    * Offer a login for the load that asked. A step-down only needs one from someone not signed in;
@@ -376,7 +354,6 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
         ...(stream.platform === 'direct' && direct?.headers ? { directHeaders: direct.headers } : {}),
         ...(stream.platform === 'direct' && direct?.label ? { customLabel: true } : {}),
       }
-      onSourceAttaching?.(role)
       const loading = session.loadSource(role, descriptor)
       generation = session.sourceRevision(role)
       await loading
@@ -393,7 +370,7 @@ export function SourceLoaderProvider({ children, onOpenSettings, onSourceAttachi
       session.endSourceChange(role, generation)
       if (loads.current[role] === request) patch(role, { busy: false })
     }
-  }, [finishAttachment, loadDescriptor, offerLogin, onSourceAttaching, patch, session])
+  }, [finishAttachment, loadDescriptor, offerLogin, patch, session])
 
   const retry = useCallback(async (role: SourceRole): Promise<boolean> => {
     const currentLoad = live.current[role]
@@ -666,7 +643,7 @@ export function SourceIssue({ role, className }: { role: SourceRole; className?:
   const snapshot = useSessionSnapshot()
   const loader = useSourceLoader()
   const load = loader.state[role]
-  const state = loader.slotMedia?.[role] ?? snapshot.media[role]
+  const state = snapshot.media[role]
   const mediaError = !load.problem && state.status === 'error' ? state.error ?? null : null
   const problem = load.problem
   if (!problem && !mediaError) return null

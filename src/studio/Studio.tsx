@@ -14,9 +14,7 @@ import { useSession, useSessionSnapshot } from '../app/SessionContext'
 import { isControlShortcutCode, SEEK_SHORTCUT_STEPS, shortcutActionFor, shortcutTitle, type ShortcutAction } from '../app/shortcuts'
 import { useCamera } from '../app/useCamera'
 import { isCommercialBreakActive, TWITCH_COMMERCIAL_BREAK_NOTICE } from '../core/commercialBreak'
-import { errorDetails, errorMessage } from '../core/errorDetails'
 import { SOURCE_ROLES, type SourceRole } from '../core/types'
-import type { WindowMode, WorkspacePlayerCommand, WorkspacePlayerReport, WorkspaceSlotSnapshot } from '../../electron/workspaceContracts'
 import { CameraOverlay } from '../ui/CameraOverlay'
 import type { StageInsets } from '../ui/floatingWindow'
 import { INITIAL_UPSCALE_STATE } from '../ui/useCameraUpscale'
@@ -66,29 +64,23 @@ import { usePlatformRoomActivities } from './PlatformRoomActivities'
 
 const ZERO_INSETS: StageInsets = { top: 0, bottom: 0 }
 
-export function Studio({ windowMode = 'single' }: { windowMode?: WindowMode } = {}): React.ReactNode {
+export function Studio(): React.ReactNode {
   const [settingsAt, setSettingsAt] = useState<SettingsTarget | null>(null)
-  const splitWindow = windowMode === 'split'
-  const handleSourceAttaching = useCallback(() => {
-    if (splitWindow) void apiClient.feature('presentPlayerWindow', undefined)
-  }, [splitWindow])
   return (
-    <SourceLoaderProvider onOpenSettings={setSettingsAt} onSourceAttaching={splitWindow ? handleSourceAttaching : undefined}>
+    <SourceLoaderProvider onOpenSettings={setSettingsAt}>
       <ComposerProvider>
         <PlatformComposerProvider>
-          <StudioView settingsAt={settingsAt} setSettingsAt={setSettingsAt} windowMode={windowMode} />
+          <StudioView settingsAt={settingsAt} setSettingsAt={setSettingsAt} />
         </PlatformComposerProvider>
       </ComposerProvider>
     </SourceLoaderProvider>
   )
 }
 
-function StudioView({ settingsAt, setSettingsAt, windowMode }: {
+function StudioView({ settingsAt, setSettingsAt }: {
   settingsAt: SettingsTarget | null
   setSettingsAt: React.Dispatch<React.SetStateAction<SettingsTarget | null>>
-  windowMode: WindowMode
 }): React.ReactNode {
-  const splitWindow = windowMode === 'split'
   const session = useSession()
   const snapshot = useSessionSnapshot()
   const platformRooms = usePlatformRoomActivities()
@@ -426,19 +418,14 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
   // Suspend, never dispose: the session is shared with the scene editor route.
   useEffect(() => () => session.suspend(), [session])
   useEffect(() => {
-    if (splitWindow) return
     const media = session.snapshot.media
     // 添加直播间 greets a fresh start only; once the viewer is in the player, only its button
     // brings it back (not an empty side or a return from the editor).
     // `studio:entered` lives for the window, so it survives the editor round trip, not a reload.
     if (!remembered('studio:entered') && media.official.status === 'empty' && media.commentary.status === 'empty') setIntake(true)
-  }, [session, splitWindow])
+  }, [session])
 
   const closeIntake = useCallback(() => { remember('studio:entered', true); setIntake(false) }, [])
-  const openStartMenu = useCallback(() => {
-    if (splitWindow) void apiClient.feature('openStartMenu', undefined)
-    else setIntake(true)
-  }, [splitWindow])
 
   // One side alone belongs on the big screen, not in the corner over an empty picture.
   // When commentary takes the main slot first (or becomes ready while official is still
@@ -591,9 +578,6 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
           onKeyDown={(event) => { if (!isSilentShortcutKey(event)) chrome.handlers.onKeyDown() }}>
           <header className="topbar" ref={topbar} {...chromeHover}>
             <div className="topbar-sources">
-              {splitWindow && (
-                <button type="button" className="icon-btn glass small" aria-label="开始菜单" title="开始菜单" onClick={openStartMenu}><Icon name="home" /></button>
-              )}
               <button type="button" className="icon-btn glass small" aria-label="解说收藏" title="解说收藏" onClick={() => setFavorites(true)}><Icon name="star" /></button>
               {SOURCE_ROLES.map((role) => (
                 <SourceChip key={role} role={role}
@@ -681,7 +665,7 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
 
                 {empty && !intake && (
                   <div className="theater-empty">
-                    <button type="button" className="btn-glass" onClick={openStartMenu}>{splitWindow ? '打开开始菜单' : '添加直播间'}</button>
+                    <button type="button" className="btn-glass" onClick={() => setIntake(true)}>添加直播间</button>
                   </div>
                 )}
               </>
@@ -767,157 +751,7 @@ function StudioView({ settingsAt, setSettingsAt, windowMode }: {
           />
         )}
         <EmbeddedLoginOverlay state={embeddedLogin} />
-        {splitWindow && <PlayerWorkspaceBridge onOpenChat={() => setChat(true)} />}
       </DanmakuActionsProvider>
     </div>
   )
-}
-
-function isWorkspacePlayerCommand(raw: unknown): raw is WorkspacePlayerCommand {
-  return Boolean(raw && typeof raw === 'object' && typeof (raw as { id?: unknown }).id === 'string' && 'action' in raw)
-}
-
-function buildWorkspaceSlot(
-  media: ReturnType<typeof useSessionSnapshot>['media'][SourceRole],
-  load: ReturnType<typeof useSourceLoader>['state'][SourceRole],
-): WorkspaceSlotSnapshot {
-  const descriptor = media.descriptor ? {
-    kind: media.descriptor.kind,
-    url: media.descriptor.url,
-    input: media.descriptor.input,
-    label: media.descriptor.label,
-    loop: media.descriptor.loop,
-    viaProxy: media.descriptor.viaProxy,
-    ...(media.descriptor.platform ? { platform: media.descriptor.platform } : {}),
-    ...(media.descriptor.sourceRoom ? { sourceRoom: media.descriptor.sourceRoom } : {}),
-    ...(media.descriptor.sourceChannel ? { sourceChannel: media.descriptor.sourceChannel } : {}),
-    ...(media.descriptor.danmakuRoom ? { danmakuRoom: media.descriptor.danmakuRoom } : {}),
-    ...(media.descriptor.customLabel ? { customLabel: true } : {}),
-  } : null
-  const mediaError = media.status === 'error' && media.error
-    ? { message: errorMessage(media.error) || '播放异常', detail: errorDetails(media.error) }
-    : null
-  return {
-    status: media.status,
-    busy: load.busy,
-    loggingIn: load.loggingIn,
-    updatingTool: load.updatingTool,
-    firstFrame: media.firstFrame,
-    descriptor,
-    problem: load.problem ? { ...load.problem } : null,
-    notes: [...load.notes],
-    login: load.login,
-    signedIn: load.signedIn,
-    mediaError,
-  }
-}
-
-const executedWorkspaceCommands = new Set<string>()
-
-/** Syncs player slot state to the Start Menu window and executes commands dispatched from it. */
-function PlayerWorkspaceBridge({ onOpenChat }: { onOpenChat: () => void }): null {
-  const snapshot = useSessionSnapshot()
-  const loader = useSourceLoader()
-  const composer = useComposer()
-  const loaderRef = useRef(loader)
-  loaderRef.current = loader
-  const composerRef = useRef(composer)
-  composerRef.current = composer
-  const openChatRef = useRef(onOpenChat)
-  openChatRef.current = onOpenChat
-  const lastReportSignature = useRef('')
-
-  useEffect(() => {
-    const report: WorkspacePlayerReport = {
-      restoring: loader.restoring,
-      restoreProblem: loader.restoreProblem,
-      slots: {
-        official: buildWorkspaceSlot(snapshot.media.official, loader.state.official),
-        commentary: buildWorkspaceSlot(snapshot.media.commentary, loader.state.commentary),
-      },
-    }
-    const signature = JSON.stringify(report)
-    if (signature === lastReportSignature.current) return
-    lastReportSignature.current = signature
-    void apiClient.feature('reportPlayerWorkspace', report)
-  }, [
-    loader.restoring,
-    loader.restoreProblem,
-    loader.state.official,
-    loader.state.commentary,
-    snapshot.media.official.status,
-    snapshot.media.official.firstFrame,
-    snapshot.media.official.descriptor,
-    snapshot.media.official.error,
-    snapshot.media.commentary.status,
-    snapshot.media.commentary.firstFrame,
-    snapshot.media.commentary.descriptor,
-    snapshot.media.commentary.error,
-  ])
-
-  useEffect(() => {
-    let live = true
-    const execute = async (command: WorkspacePlayerCommand): Promise<void> => {
-      if (executedWorkspaceCommands.has(command.id)) return
-      executedWorkspaceCommands.add(command.id)
-      if (executedWorkspaceCommands.size > 256) {
-        const oldest = executedWorkspaceCommands.values().next().value
-        if (oldest) executedWorkspaceCommands.delete(oldest)
-      }
-      let ok = false
-      try {
-        const currentLoader = loaderRef.current
-        switch (command.action.kind) {
-          case 'open-player':
-            ok = true
-            break
-          case 'load-input':
-            ok = await currentLoader.loadInput(
-              command.action.role,
-              command.action.input,
-              command.action.platform,
-              command.action.direct,
-            )
-            break
-          case 'restore-previous':
-            ok = await currentLoader.restorePrevious()
-            break
-          case 'retry':
-            ok = await currentLoader.retry(command.action.role)
-            break
-          case 'clear-problem':
-            currentLoader.clearProblem(command.action.role)
-            ok = true
-            break
-          case 'update-tool-and-retry':
-            await currentLoader.updateToolAndRetry(command.action.role)
-            ok = !loaderRef.current.state[command.action.role].problem
-            break
-          case 'fill-chat':
-            composerRef.current.fill(command.action.text)
-            openChatRef.current()
-            ok = true
-            break
-        }
-      } catch {
-        ok = false
-      } finally {
-        void apiClient.feature('completePlayerCommand', { id: command.id, ok })
-      }
-    }
-
-    const release = apiClient.subscribeFeatures(event => {
-      if (!live || event.topic !== 'workspace-command' || !isWorkspacePlayerCommand(event.data)) return
-      void execute(event.data)
-    })
-    void apiClient.feature('reportPlayerReady', undefined).then(result => {
-      if (!live || !result.ok || !Array.isArray(result.value)) return
-      for (const command of result.value) {
-        if (isWorkspacePlayerCommand(command)) void execute(command)
-      }
-    }).catch(() => {})
-    return () => { live = false; release() }
-  }, [])
-
-  return null
 }

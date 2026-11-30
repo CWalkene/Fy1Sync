@@ -122,32 +122,22 @@ describe('network and account IPC authority', () => {
     expect(f.set).toHaveBeenCalledExactlyOnceWith('system')
   })
 
-  it('persists concurrent Start and Player patches and notifies only the other primary window after each save', async () => {
+  it('persists concurrent network preference patches and rejects invalid patches', async () => {
     const directory = mkdtempSync(path.join(os.tmpdir(), 'network-ipc-'))
     cleanups.push(() => rmSync(directory, { recursive: true, force: true }))
-    const restricted = contents(3)
-    const f = ipcFixture({ extraContents: [restricted], allowEvent: () => true }, new NetworkPreferences(directory))
-    const start = contents(2)
-    f.installed.registerWindow(start, { role: 'start' })
-    const before = await f.invoke(start, 'getNetworkPreferences', undefined)
-    expect(await f.invoke(f.main, 'getNetworkPreferences', undefined)).toEqual(before)
+    const f = ipcFixture({}, new NetworkPreferences(directory))
     const rule = { origin: 'https://media.invalid', headers: { Referer: 'fixture' }, verifyTls: true, verifyProxyTls: true }
-    const [startSave, playerSave] = await Promise.all([
-      f.invoke(start, 'setNetworkPreferences', { patch: { domesticRouting: 'system', media: { routing: 'direct' } } }),
+    const [firstSave, secondSave] = await Promise.all([
+      f.invoke(f.main, 'setNetworkPreferences', { patch: { domesticRouting: 'system', media: { routing: 'direct' } } }),
       f.invoke(f.main, 'setNetworkPreferences', { patch: { sourceRules: { upsert: [rule], remove: [] } } }),
     ])
-    expect(startSave).toMatchObject({ ok: true })
+    expect(firstSave).toMatchObject({ ok: true })
     const combined = { domesticRouting: 'system', media: { ...DEFAULT_MEDIA_NETWORK, routing: 'direct', sourceRules: [rule] } }
-    expect(playerSave).toMatchObject({ ok: true, value: combined })
+    expect(secondSave).toMatchObject({ ok: true, value: combined })
     expect(await new NetworkPreferences(directory).get()).toMatchObject(combined)
-    const event = { topic: 'network-preferences-changed', data: null }
-    expect(start.send).toHaveBeenCalledExactlyOnceWith('stream-syncer:features', event)
-    expect(f.main.send).toHaveBeenCalledExactlyOnceWith('stream-syncer:features', event)
-    expect(restricted.send).not.toHaveBeenCalled()
 
-    await expect(f.invoke(start, 'setNetworkPreferences', { patch: { media: { routing: 'custom' } } }))
+    await expect(f.invoke(f.main, 'setNetworkPreferences', { patch: { media: { routing: 'custom' } } }))
       .resolves.toMatchObject({ code: 'invalid-arguments' })
-    expect(f.main.send).toHaveBeenCalledOnce()
     expect(await new NetworkPreferences(directory).get()).toMatchObject(combined)
   })
 

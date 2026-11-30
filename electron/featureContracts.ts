@@ -16,7 +16,6 @@ import { BILIBILI_LOTTERY_METHODS, type BilibiliLotteryMethods } from '../src/co
 import type { BilibiliEmoteCatalog } from '../server/platforms/bilibiliEmotes'
 import type { BilibiliRoomSnapshot, BilibiliWatchEvidenceStatus } from '../server/platforms/bilibiliRoomInsights'
 import type { DouyinLotterySnapshot, DouyinLotteryTarget } from '../src/core/douyinLottery'
-import { WORKSPACE_METHODS, type WorkspaceMethods } from './workspaceContracts'
 import type { ClientToServerMessage } from '../sync-relay/protocol'
 import type { PeerSyncTransportStatus } from './peerSyncService'
 export type { Cs2Schedule, Cs2Match, Cs2Team, Cs2Stream, HuyaOfficialLookupInput, HuyaOfficialMatch, StreamTitle, StreamTitleInput } from '../server/esports/types'
@@ -61,7 +60,7 @@ export interface SavedRoomMetadata {
 }
 export type SaveRoomInput = Pick<SavedRoom, 'role' | 'input' | 'platform' | 'label' | 'headers'>
 
-export interface FeatureMethods extends BackendMethods, BilibiliLotteryMethods, WorkspaceMethods {
+export interface FeatureMethods extends BackendMethods, BilibiliLotteryMethods {
   getCs2Schedule: { args: { refresh?: boolean } | undefined; result: Cs2Schedule }
   /** Open the fixed Liquipedia page in the user's browser for manual IP verification. */
   openLiquipediaVerification: { args: undefined; result: { opened: true } }
@@ -156,6 +155,5 @@ export const FEATURE_METHODS = [
   'checkAppUpdate', 'getAppUpdateState',
   'getOnlineUpdateState', 'setOnlineUpdateSource', 'checkOnlineUpdate', 'downloadOnlineUpdate',
   'cancelOnlineUpdate', 'applyOnlineUpdate', 'rollbackFrontendUpdate', 'reportFrontendReady',
-  ...WORKSPACE_METHODS,
   'peerSyncConnect', 'peerSyncSend', 'peerSyncDisconnect', 'peerSyncStatus',
 ] as const satisfies readonly FeatureMethod[]

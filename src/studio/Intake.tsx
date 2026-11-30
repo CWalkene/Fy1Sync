@@ -18,23 +18,16 @@ import { LoginOffer, PLATFORM_LABEL, ROLE_LABEL, SOURCE_HINT, SOURCE_KINDS, Sour
 
 const ROOM_PLATFORMS: RoomPlatform[] = ['douyu', 'bilibili', 'huya', 'douyin']
 
-export function Intake({ onClose, onSchedule, onFavorites, mode = 'overlay', playerPresented = false, onOpenPlayer }: {
+export function Intake({ onClose, onSchedule, onFavorites }: {
   onClose: () => void
   /** Open 赛程, to pick the official broadcast by match. */
   onSchedule: () => void
   onFavorites?: () => void
-  /** `window` renders inside the standalone Start Menu window instead of an overlay dialog. */
-  mode?: 'overlay' | 'window'
-  playerPresented?: boolean
-  onOpenPlayer?: () => void
 }): React.ReactNode {
   const session = useSession()
   const snapshot = useSessionSnapshot()
   const loader = useSourceLoader()
-  const media = loader.slotMedia ?? snapshot.media
-  const mediaRef = useRef(media)
-  mediaRef.current = media
-  const standalone = mode === 'window'
+  const media = snapshot.media
   // The side being filled. None until the viewer picks; the field waits for that.
   const [role, setRole] = useState<SourceRole | null>(null)
   const [text, setText] = useState('')
@@ -50,7 +43,7 @@ export function Intake({ onClose, onSchedule, onFavorites, mode = 'overlay', pla
     official: media.official.firstFrame ? session.sourceRevision('official') : null,
     commentary: media.commentary.firstFrame ? session.sourceRevision('commentary') : null,
   })
-  const pictureVisible = !standalone && SOURCE_ROLES.some(side => media[side].status === 'ready' && media[side].firstFrame
+  const pictureVisible = SOURCE_ROLES.some(side => media[side].status === 'ready' && media[side].firstFrame
     && picturesAtOpen.current[side] !== session.sourceRevision(side))
   const anyLoaded = SOURCE_ROLES.some((side) => media[side].status !== 'empty')
   const anyBusy = SOURCE_ROLES.some((side) => loader.state[side].busy)
@@ -58,18 +51,17 @@ export function Intake({ onClose, onSchedule, onFavorites, mode = 'overlay', pla
   const canSubmit = role !== null && text.trim() !== '' && (bare === null || roomPlatform !== null) && !loader.state[role].busy
 
   useEffect(() => { if (role) field.current?.focus() }, [role])
-  // Escape leaves from anywhere in overlay mode: after a choice button disappears, focus is no longer inside.
+  // Escape leaves from anywhere: after a choice button disappears, focus is no longer inside.
   useEffect(() => {
-    if (standalone) return
     const onKey = (event: KeyboardEvent): void => { if (event.key === 'Escape') onClose() }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [onClose, standalone])
+  }, [onClose])
   // Reveal the first picture as soon as either stream presents a frame, even while the other side keeps loading.
   useEffect(() => {
-    if (standalone || text.trim()) return
+    if (text.trim()) return
     if (pictureVisible || (restoreSucceeded && !anyBusy && pendingSubmissions === 0 && !loader.restoring)) onClose()
-  }, [standalone, pictureVisible, restoreSucceeded, text, anyBusy, pendingSubmissions, loader.restoring, onClose])
+  }, [pictureVisible, restoreSucceeded, text, anyBusy, pendingSubmissions, loader.restoring, onClose])
 
   const pick = (next: SourceRole): void => {
     if (next !== role) draftRevision.current++
@@ -111,7 +103,7 @@ export function Intake({ onClose, onSchedule, onFavorites, mode = 'overlay', pla
         return
       }
       // Ready for the other side, if it is still empty.
-      const other = SOURCE_ROLES.find((next) => next !== side && mediaRef.current[next].status === 'empty' && !loader.state[next].busy)
+      const other = SOURCE_ROLES.find((next) => next !== side && session.snapshot.media[next].status === 'empty' && !loader.state[next].busy)
       if (other) setRole(other)
     }).finally(() => setPendingSubmissions(count => count - 1))
   }
@@ -120,7 +112,9 @@ export function Intake({ onClose, onSchedule, onFavorites, mode = 'overlay', pla
   const previous = loader.previousSources ?? {}
   const restorable = SOURCE_ROLES.filter(side => previous[side] && !loader.state[side].busy && ['empty', 'error'].includes(media[side].status))
   const restoreHint = SOURCE_ROLES.filter(side => previous[side]).map(side => `${ROLE_LABEL[side]}：${previous[side]!.label || previous[side]!.input}`).join('；')
-  const content = (
+
+  return (
+    <div className="intake" role="dialog" aria-modal="true" aria-label="添加直播间">
       <div className="intake-body">
         <div className="intake-heading">
           <h1 className="intake-title">添加直播间</h1>
@@ -170,7 +164,7 @@ export function Intake({ onClose, onSchedule, onFavorites, mode = 'overlay', pla
         {role !== null && <SourceIssue role={role} className="intake-error" />}
 
         <div className="intake-actions">
-          {(standalone || (media.official.status === 'empty' && !loader.state.official.busy)) && (
+          {media.official.status === 'empty' && !loader.state.official.busy && (
             <button type="button" className="intake-find" onClick={onSchedule}>
               <Icon name="trophy" />
               <span>CS2 赛程</span>
@@ -181,28 +175,17 @@ export function Intake({ onClose, onSchedule, onFavorites, mode = 'overlay', pla
         </div>
 
         <p className="intake-foot">
-          {standalone ? (
-            <button type="button" className="link-btn intake-skip" onClick={onOpenPlayer ?? onClose}>
-              {playerPresented ? '切换到播放画面' : anyLoaded ? '打开播放画面' : '打开空播放窗口'}
-            </button>
-          ) : (
-            <button type="button" className="link-btn intake-skip" onClick={onClose}>{anyLoaded ? '开始观看' : '跳过'}</button>
-          )}
+          <button type="button" className="link-btn intake-skip" onClick={onClose}>{anyLoaded ? '开始观看' : '跳过'}</button>
         </p>
       </div>
-  )
-
-  return standalone ? (
-    <main className="intake is-window" aria-label="添加直播间">{content}</main>
-  ) : (
-    <div className="intake" role="dialog" aria-modal="true" aria-label="添加直播间">{content}</div>
+    </div>
   )
 }
 
 function Slot({ role, selected, onPick }: { role: SourceRole; selected: boolean; onPick: () => void }): React.ReactNode {
   const snapshot = useSessionSnapshot()
   const loader = useSourceLoader()
-  const state = loader.slotMedia?.[role] ?? snapshot.media[role]
+  const state = snapshot.media[role]
   const load = loader.state[role]
   const status = load.busy ? 'loading' : state.status
   const descriptor = state.descriptor

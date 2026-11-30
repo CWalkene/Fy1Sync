@@ -4,7 +4,6 @@ import { ErrorBoundary } from './ui/ErrorBoundary'
 import { Session } from './app/session'
 import { SessionProvider } from './app/SessionContext'
 import { Studio } from './studio/Studio'
-import { StartWindow } from './studio/StartWindow'
 import { TitleBar } from './studio/TitleBar'
 import { FrontendReady } from './app/FrontendReady'
 import './studio/titlebar.css'
@@ -19,30 +18,11 @@ function sharedSession(): Session {
 }
 
 function App(): React.ReactNode {
-  const pathname = window.location.pathname.replace(/\/+$/, '')
-  if (pathname === '/pip') {
+  if (window.location.pathname.replace(/\/+$/, '') === '/pip') {
     return (
       <Suspense fallback={null}>
         <PipPage />
       </Suspense>
-    )
-  }
-  if (pathname === '/start') {
-    return (
-      <SessionProvider session={sharedSession()}>
-        <TitleBar detail="开始菜单" />
-        <StartWindow />
-        <FrontendReady />
-      </SessionProvider>
-    )
-  }
-  if (pathname === '/player') {
-    return (
-      <SessionProvider session={sharedSession()}>
-        <TitleBar detail="播放画面" />
-        <Studio windowMode="split" />
-        <FrontendReady />
-      </SessionProvider>
     )
   }
   return (

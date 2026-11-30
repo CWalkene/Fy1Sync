@@ -19,14 +19,22 @@ import { LoginOffer, PLATFORM_LABEL, ROLE_LABEL, SourceIssue, parseDanmakuRoomIn
 import { sourceDanmakuRoom } from '../core/sourceDanmaku'
 import { danmakuRoom } from '../../server/danmaku/types'
 import { canSave, removeSavedRoom, saveRoom, savedFor, useSavedRooms, useSavedRoomsState, type SavedRoom } from './savedRooms'
+import { savedRoomTarget } from '../core/savedRoomIdentity'
 import { ReadError } from './ReadError'
+
+export interface PreviewToggleOptions {
+  visible: boolean
+  onChange: (visible: boolean) => void
+  canReset?: boolean
+  onReset?: () => void
+}
 
 export function SourceChip({ role, onSchedule, onShowPreview = null, previewToggle = null }: {
   role: SourceRole
   /** Open 赛程; offered on the picture's panel. */
   onSchedule?: () => void
   onShowPreview?: (() => void) | null
-  previewToggle?: { visible: boolean; onChange: (visible: boolean) => void } | null
+  previewToggle?: PreviewToggleOptions | null
 }): React.ReactNode {
   const snapshot = useSessionSnapshot()
   const loader = useSourceLoader()
@@ -63,7 +71,7 @@ function SourcePanel({ role, onDone, onSchedule, previewToggle }: {
   role: SourceRole
   onSchedule?: () => void
   onDone: () => void
-  previewToggle: { visible: boolean; onChange: (visible: boolean) => void } | null
+  previewToggle: PreviewToggleOptions | null
 }): React.ReactNode {
   const session = useSession()
   const snapshot = useSessionSnapshot()
@@ -128,10 +136,11 @@ function SourcePanel({ role, onDone, onSchedule, previewToggle }: {
         const directOptions = room.platform === 'direct'
           ? { ...(room.label ? { label: room.label } : {}), ...(room.headers ? { headers: room.headers } : {}) }
           : undefined
-        setInput(room.input)
+        const target = room.platform === 'youtube' ? savedRoomTarget(room) : room.input
+        setInput(target)
         if (platform) setRoomPlatform(platform)
         if (directOptions) setDirectDraft(draftFromDirectOptions(directOptions))
-        void loader.loadInput('commentary', room.input, platform, ...(hasDirectOptions(directOptions) ? [directOptions] : []))
+        void loader.loadInput('commentary', target, platform, ...(hasDirectOptions(directOptions) ? [directOptions] : []))
           .then((ok) => { if (ok) onDone() })
       }} />}
       {role === 'official' && onSchedule && (
@@ -177,7 +186,22 @@ function SourcePanel({ role, onDone, onSchedule, previewToggle }: {
         void session.retryDanmaku(chat.key).finally(() => setChatRetrying(false))
       }}>重新连接此房间弹幕</button>}
       {previewToggle && (
-        <Switch label="显示小画面" checked={previewToggle.visible} onChange={previewToggle.onChange} />
+        <div className="field-stack">
+          <Switch label="显示小画面" checked={previewToggle.visible} onChange={previewToggle.onChange} />
+          {previewToggle.onReset && (
+            <div className="row-split">
+              <span className="muted">小画面位置</span>
+              <button
+                type="button"
+                className="btn-quiet small"
+                disabled={previewToggle.canReset === false}
+                onClick={previewToggle.onReset}
+              >
+                重置位置
+              </button>
+            </div>
+          )}
+        </div>
       )}
       {(role === 'commentary' || state.status !== 'empty') && (
         <div className="row-split panel-foot">
@@ -290,7 +314,7 @@ function SaveButton(): React.ReactNode {
 
 const SAVED_STATUS_LABEL = { live: '直播中', offline: '未开播', replay: '回放中', unknown: '状态未知', direct: '直链片源' } as const
 
-/** Saved commentary rooms, one click to load; the one already playing is marked. */
+/** Saved commentary rooms in persisted display order, one click to load; the one already playing is marked. */
 function SavedList({ onPick }: { onPick: (room: SavedRoom) => void }): React.ReactNode {
   const snapshot = useSessionSnapshot()
   const loader = useSourceLoader()
@@ -302,7 +326,7 @@ function SavedList({ onPick }: { onPick: (room: SavedRoom) => void }): React.Rea
   return (
     <div className="saved" role="group" aria-label="解说收藏的直播间">
       <span className="muted">解说收藏</span>
-      <ul className="saved-list">
+      <ul className="saved-list" aria-label="解说收藏列表">
         {saved.rooms.map((room) => {
           const playing = savedFor([room], current) !== null
           const status = room.platform === 'direct' ? 'direct' : (room.metadata?.status ?? 'unknown')

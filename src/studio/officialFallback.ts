@@ -1,4 +1,5 @@
 import type { PlaybackRecoveryPhase, SessionSnapshot } from '../app/session'
+import type { SourceRole } from '../core/types'
 
 export type OfficialHealth = 'empty' | 'error' | 'reconnecting' | 'stalled' | 'loading' | 'healthy'
 
@@ -13,6 +14,12 @@ export interface OfficialFallbackState {
   restoreOfficialPreviewHidden: boolean
   /** Streamer camera overlay enabled state before switching. */
   restoreCamera: boolean
+  /** Automatically switch main role back to official once recovery synchronization succeeds. */
+  autoReturn: boolean
+  /** Suppresses toasts and secondary preview popup for seamless background recovery. */
+  silent: boolean
+  /** Number of silent sync retries already attempted for this recovery cycle. */
+  retryCount: number
   /** Prevents repeated automatic sync loops for the same cycle. */
   syncAttempted: boolean
   /** Official source revision when this cycle started; a new source retriggers initial sync. */
@@ -24,14 +31,14 @@ export interface PreviewStatusBadge {
   tone: 'busy' | 'ready' | 'warn' | 'idle'
 }
 
-/** Classifies whether the official picture is healthy or currently impaired (loading/stalled/reconnecting/failed). */
-export function assessOfficialHealth(snapshot: SessionSnapshot): OfficialHealth {
-  const media = snapshot.media.official
+/** Classifies whether a stream role is healthy or currently impaired (loading/stalled/reconnecting/failed). */
+export function assessStreamHealth(snapshot: SessionSnapshot, role: SourceRole): OfficialHealth {
+  const media = snapshot.media[role]
   if (media.status === 'empty') return 'empty'
-  const buffer = snapshot.buffers.official
+  const buffer = snapshot.buffers[role]
   if (media.status === 'error' || buffer?.state === 'failed') return 'error'
   if (buffer?.state === 'reconnecting') return 'reconnecting'
-  if (snapshot.playbackDiagnostics.official?.ongoing || media.buffering || buffer?.state === 'stalled') {
+  if (snapshot.playbackDiagnostics[role]?.ongoing || media.buffering || buffer?.state === 'stalled') {
     return 'stalled'
   }
   if (media.status === 'loading' || buffer?.state === 'starting' || buffer?.state === 'buffering') {
@@ -40,8 +47,17 @@ export function assessOfficialHealth(snapshot: SessionSnapshot): OfficialHealth 
   return 'healthy'
 }
 
+/** Classifies whether the official picture is healthy or currently impaired (loading/stalled/reconnecting/failed). */
+export function assessOfficialHealth(snapshot: SessionSnapshot): OfficialHealth {
+  return assessStreamHealth(snapshot, 'official')
+}
+
 export function isOfficialUnhealthy(health: OfficialHealth): boolean {
   return health === 'error' || health === 'reconnecting' || health === 'stalled' || health === 'loading'
+}
+
+export function shouldAutoFallbackHealth(health: OfficialHealth): boolean {
+  return health === 'error' || health === 'reconnecting' || health === 'stalled'
 }
 
 export function cameraActivateHint(health: OfficialHealth): string {
@@ -59,6 +75,7 @@ export function fallbackPreviewBadge(
   health: OfficialHealth,
   mode: OfficialFallbackMode = 'fallback',
   recoveryPhase?: PlaybackRecoveryPhase,
+  autoReturn = false,
 ): PreviewStatusBadge | null {
   switch (health) {
     case 'error': return { text: '画面加载失败', tone: 'warn' }
@@ -84,8 +101,8 @@ export function fallbackPreviewBadge(
       if (recoveryPhase === 'stabilizing') return { text: '等待画面缓冲稳定…', tone: 'busy' }
       if (recoveryPhase === 'waiting') return { text: '等待画面恢复稳定…', tone: 'busy' }
       return { text: '已恢复，准备同步…', tone: 'busy' }
-    case 'syncing': return { text: '已恢复，同步中…', tone: 'busy' }
-    case 'synced': return { text: '已同步 · 点击切回', tone: 'ready' }
+    case 'syncing': return { text: autoReturn ? '已恢复，同步后切回…' : '已恢复，同步中…', tone: 'busy' }
+    case 'synced': return { text: autoReturn ? '已同步 · 切回中…' : '已同步 · 点击切回', tone: 'ready' }
     case 'recovered':
     case 'failed': return { text: '已恢复 · 点击切回', tone: 'ready' }
     case 'watching': return { text: '点击切回画面', tone: 'idle' }

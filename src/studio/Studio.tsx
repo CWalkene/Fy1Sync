@@ -35,9 +35,11 @@ import { CastButton } from './CastButton'
 import { clearPreviewWindow, loadPreviewWindow, PreviewPip } from './PreviewPip'
 import {
   assessOfficialHealth,
+  assessStreamHealth,
   cameraActivateHint,
   fallbackPreviewBadge,
   isOfficialUnhealthy,
+  shouldAutoFallbackHealth,
   type OfficialFallbackState,
 } from './officialFallback'
 import type { RecordsTab } from './records/DanmakuRecords'
@@ -136,9 +138,16 @@ function StudioView({ settingsAt, setSettingsAt }: {
     setPreviewHiddenByRole((prev) => ({ ...prev, [currentOther]: !prev[currentOther] }))
   }, [session])
   const [officialFallback, setOfficialFallback] = useState<OfficialFallbackState | null>(null)
+  const officialFallbackRef = useRef<OfficialFallbackState | null>(null)
+  officialFallbackRef.current = officialFallback
   const fallbackSyncRun = useRef(0)
   const fallbackSyncOwned = useRef(false)
   const fallbackActivated = useRef(false)
+  const officialEverReady = useRef(false)
+  if (snapshot.media.official.status === 'ready') officialEverReady.current = true
+  else if (snapshot.media.official.status === 'empty') officialEverReady.current = false
+  const autoFallbackUnhealthySince = useRef<number | null>(null)
+  const manualReturnWhileUnhealthy = useRef(false)
   const [addingStream, setAddingStream] = useState(false)
   // 赛程 opens over 添加直播间 or the player and closes back to whichever is behind it.
   const [scheduleFrom, setScheduleFrom] = useState<'intake' | 'source' | null>(null)
@@ -199,42 +208,61 @@ function StudioView({ settingsAt, setSettingsAt }: {
   const officialRevision = session.sourceRevision('official')
   const officialHealth = assessOfficialHealth(snapshot)
   const officialUnhealthy = isOfficialUnhealthy(officialHealth)
+  const commentaryHealthy = assessStreamHealth(snapshot, 'commentary') === 'healthy'
   const officialRecoveryPending = snapshot.playbackRecovery !== null && snapshot.playbackRecovery.role !== 'commentary'
   const officialAutoSyncRunning = snapshot.autoSync.phase !== 'idle' && snapshot.autoSync.phase !== 'done' && snapshot.autoSync.phase !== 'failed'
 
-  const enterOfficialFallback = useCallback(() => {
-    if (session.snapshot.mainRole !== 'official' || session.snapshot.media.official.status === 'empty') return
-    const health = assessOfficialHealth(session.snapshot)
-    const recovery = session.snapshot.playbackRecovery
+  if (!officialUnhealthy || mainRole !== 'official') {
+    manualReturnWhileUnhealthy.current = false
+  }
+
+  const restoreOfficialFromFallback = useCallback((state: OfficialFallbackState, notice?: string) => {
+    fallbackSyncRun.current++
+    fallbackSyncOwned.current = false
+    fallbackActivated.current = false
+    session.cancelOfficialFallbackRecovery()
+    setRolePreviewHidden('official', state.restoreOfficialPreviewHidden)
+    if (state.restoreCamera && camera.config && !camera.config.enabled) {
+      camera.setEnabled(true)
+    }
+    setOfficialFallback(null)
+    session.setMainRole('official')
+    if (notice) session.notice('info', notice)
+  }, [camera, session, setRolePreviewHidden])
+
+  const enterOfficialFallback = useCallback((options?: { auto?: boolean }) => {
+    const latest = session.snapshot
+    if (latest.mainRole !== 'official' || latest.media.official.status === 'empty') return
+    const health = assessOfficialHealth(latest)
+    const recovery = latest.playbackRecovery
     const needsSync = isOfficialUnhealthy(health) || (recovery !== null && recovery.role !== 'commentary')
     fallbackSyncRun.current++
     fallbackSyncOwned.current = false
     fallbackActivated.current = false
+    autoFallbackUnhealthySince.current = null
+    const silent = Boolean(options?.auto)
     setOfficialFallback({
       mode: 'fallback',
       phase: needsSync ? 'waiting' : 'watching',
       restoreOfficialPreviewHidden: previewHiddenByRole.official,
       restoreCamera: Boolean(camera.config?.enabled),
+      autoReturn: Boolean(silent || needsSync),
+      silent,
+      retryCount: 0,
       syncAttempted: false,
       officialRevision: session.sourceRevision('official'),
     })
-    setRolePreviewHidden('official', false)
+    setRolePreviewHidden('official', silent)
     if (needsSync) session.beginOfficialFallbackRecovery()
     session.setMainRole('commentary')
   }, [camera.config?.enabled, previewHiddenByRole.official, session, setRolePreviewHidden])
 
   const handlePreviewSwap = useCallback(() => {
     if (officialFallback && mainRole === 'commentary' && otherRole === 'official') {
-      fallbackSyncRun.current++
-      fallbackSyncOwned.current = false
-      fallbackActivated.current = false
-      session.cancelOfficialFallbackRecovery()
-      setRolePreviewHidden('official', officialFallback.restoreOfficialPreviewHidden)
-      if (officialFallback.restoreCamera && camera.config && !camera.config.enabled) {
-        camera.setEnabled(true)
+      if (isOfficialUnhealthy(assessOfficialHealth(session.snapshot))) {
+        manualReturnWhileUnhealthy.current = true
       }
-      setOfficialFallback(null)
-      session.setMainRole('official')
+      restoreOfficialFromFallback(officialFallback)
       return
     }
     if (mainRole === 'official' && (officialUnhealthy || officialRecoveryPending)) {
@@ -242,7 +270,49 @@ function StudioView({ settingsAt, setSettingsAt }: {
       return
     }
     session.swapRoles()
-  }, [camera, enterOfficialFallback, mainRole, officialFallback, officialRecoveryPending, officialUnhealthy, otherRole, session, setRolePreviewHidden])
+  }, [enterOfficialFallback, mainRole, officialFallback, officialRecoveryPending, officialUnhealthy, otherRole, restoreOfficialFromFallback, session])
+
+  const autoFallbackEligible = mainRole === 'official'
+    && !officialFallback
+    && officialEverReady.current
+    && snapshot.playing
+    && !snapshot.qualityBusy.official
+    && !snapshot.offsetBusy
+    && !officialAutoSyncRunning
+    && !manualReturnWhileUnhealthy.current
+    && commentaryHealthy
+    && shouldAutoFallbackHealth(officialHealth)
+  const autoFallbackConfirmed = officialHealth === 'error'
+    || officialHealth === 'reconnecting'
+    || Boolean(snapshot.playbackDiagnostics.official?.ongoing)
+    || snapshot.buffers.official?.state === 'stalled'
+
+  useEffect(() => {
+    if (!autoFallbackEligible) {
+      autoFallbackUnhealthySince.current = null
+      return
+    }
+    const now = Date.now()
+    autoFallbackUnhealthySince.current ??= now
+    const targetDelayMs = autoFallbackConfirmed ? 250 : 1500
+    const remainingMs = Math.max(0, targetDelayMs - (now - autoFallbackUnhealthySince.current))
+    const timer = setTimeout(() => {
+      const latest = session.snapshot
+      if (
+        latest.mainRole !== 'official'
+        || officialFallbackRef.current !== null
+        || !latest.playing
+        || latest.qualityBusy.official
+        || latest.offsetBusy
+        || (latest.autoSync.phase !== 'idle' && latest.autoSync.phase !== 'done' && latest.autoSync.phase !== 'failed')
+        || manualReturnWhileUnhealthy.current
+        || assessStreamHealth(latest, 'commentary') !== 'healthy'
+        || !shouldAutoFallbackHealth(assessOfficialHealth(latest))
+      ) return
+      enterOfficialFallback({ auto: true })
+    }, remainingMs)
+    return () => clearTimeout(timer)
+  }, [autoFallbackConfirmed, autoFallbackEligible, enterOfficialFallback, session])
 
   useEffect(() => {
     if (!officialFallback) return
@@ -257,6 +327,9 @@ function StudioView({ settingsAt, setSettingsAt }: {
     if (mainRole !== 'commentary') {
       // Wait for Session's microtask notification to deliver mainRole='commentary' right after switching.
       if (!fallbackActivated.current) return
+      if (isOfficialUnhealthy(assessOfficialHealth(session.snapshot))) {
+        manualReturnWhileUnhealthy.current = true
+      }
       fallbackSyncRun.current++
       fallbackSyncOwned.current = false
       fallbackActivated.current = false
@@ -302,18 +375,18 @@ function StudioView({ settingsAt, setSettingsAt }: {
       const synced = snapshot.autoSync.phase === 'done' && Boolean(result?.applied && !result.dryRun && !result.failure)
       if (officialFallback.mode === 'initial') {
         if (synced) {
-          fallbackSyncRun.current++
-          fallbackSyncOwned.current = false
-          fallbackActivated.current = false
-          setOfficialFallback(null)
-          session.setMainRole('official')
+          restoreOfficialFromFallback(officialFallback, '已自动对齐，已切换至画面流')
         } else {
           setOfficialFallback((prev) => (prev ? { ...prev, phase: 'failed', syncAttempted: true } : null))
         }
         return
       }
+      if (synced && officialFallback.autoReturn) {
+        restoreOfficialFromFallback(officialFallback)
+        return
+      }
       setOfficialFallback((prev) => (prev ? { ...prev, phase: synced ? 'synced' : 'recovered', syncAttempted: true } : null))
-      if (synced) session.notice('info', '官方画面已恢复并同步，点击小窗可切回')
+      if (synced && !officialFallback.silent) session.notice('info', '官方画面已恢复并同步，点击小窗可切回')
       return
     }
     if (
@@ -328,9 +401,12 @@ function StudioView({ settingsAt, setSettingsAt }: {
     ) {
       const runId = ++fallbackSyncRun.current
       const mode = officialFallback.mode
+      const syncOptions = officialFallback.silent
+        ? { silentSuccess: true, silentFailure: true }
+        : { silentSuccess: true }
       fallbackSyncOwned.current = true
       setOfficialFallback((prev) => (prev ? { ...prev, phase: 'syncing', syncAttempted: true } : null))
-      void session.syncNow({ silentSuccess: true }).then((result) => {
+      void session.syncNow(syncOptions).then((result) => {
         if (fallbackSyncRun.current !== runId) return
         fallbackSyncOwned.current = false
         const currentHealth = assessOfficialHealth(session.snapshot)
@@ -340,19 +416,21 @@ function StudioView({ settingsAt, setSettingsAt }: {
           return
         }
         const synced = Boolean(result.applied && !result.dryRun && !result.failure)
+        const currentFallback = officialFallbackRef.current
         if (mode === 'initial') {
-          if (synced) {
-            fallbackActivated.current = false
-            setOfficialFallback(null)
-            session.setMainRole('official')
-            session.notice('info', '已自动对齐，已切换至画面流')
+          if (synced && currentFallback) {
+            restoreOfficialFromFallback(currentFallback, '已自动对齐，已切换至画面流')
           } else {
             setOfficialFallback((prev) => (prev ? { ...prev, phase: 'failed', syncAttempted: true } : null))
           }
           return
         }
+        if (synced && currentFallback?.autoReturn) {
+          restoreOfficialFromFallback(currentFallback)
+          return
+        }
         setOfficialFallback((prev) => (prev ? { ...prev, phase: synced ? 'synced' : 'recovered', syncAttempted: true } : null))
-        if (synced) session.notice('info', '官方画面已恢复并同步，点击小窗可切回')
+        if (synced && !currentFallback?.silent) session.notice('info', '官方画面已恢复并同步，点击小窗可切回')
       }).catch(() => {
         if (fallbackSyncRun.current !== runId) return
         fallbackSyncOwned.current = false
@@ -367,6 +445,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
     officialRecoveryPending,
     officialRevision,
     officialUnhealthy,
+    restoreOfficialFromFallback,
     session,
     snapshot.autoSync.lastResult,
     snapshot.autoSync.phase,
@@ -378,9 +457,32 @@ function StudioView({ settingsAt, setSettingsAt }: {
     snapshot.playing,
   ])
 
+  const shouldRetrySilentFallbackSync = Boolean(
+    officialFallback
+    && officialFallback.mode === 'fallback'
+    && officialFallback.silent
+    && officialFallback.autoReturn
+    && officialFallback.phase === 'recovered'
+    && officialFallback.retryCount < 3
+    && mainRole === 'commentary'
+    && officialHealth === 'healthy'
+    && snapshot.playing,
+  )
+  useEffect(() => {
+    if (!shouldRetrySilentFallbackSync) return
+    const timer = setTimeout(() => {
+      setOfficialFallback((prev) => (
+        prev && prev.phase === 'recovered' && prev.retryCount < 3
+          ? { ...prev, phase: 'waiting', syncAttempted: false, retryCount: prev.retryCount + 1 }
+          : prev
+      ))
+    }, 5000)
+    return () => clearTimeout(timer)
+  }, [shouldRetrySilentFallbackSync])
+
   const officialRecoveryPhase = snapshot.playbackRecovery?.role !== 'commentary' ? snapshot.playbackRecovery?.phase : undefined
   const previewStatusBadge = officialFallback && otherRole === 'official'
-    ? fallbackPreviewBadge(officialFallback.phase, officialHealth, officialFallback.mode, officialRecoveryPhase)
+    ? fallbackPreviewBadge(officialFallback.phase, officialHealth, officialFallback.mode, officialRecoveryPhase, officialFallback.autoReturn)
     : null
   const mainCommercialBreak = isCommercialBreakActive({
     platform: mainMedia.descriptor?.platform,
@@ -431,9 +533,6 @@ function StudioView({ settingsAt, setSettingsAt }: {
   // When commentary takes the main slot first (or becomes ready while official is still
   // initially loading), wait for synchronization before switching mainRole back to official.
   const autoReturnRole = useRef<SourceRole | null>(null)
-  const officialEverReady = useRef(false)
-  if (snapshot.media.official.status === 'ready') officialEverReady.current = true
-  else if (snapshot.media.official.status === 'empty') officialEverReady.current = false
   const mainStatus = snapshot.media[mainRole].status
   const otherStatus = snapshot.media[otherRole].status
   useEffect(() => {
@@ -457,6 +556,9 @@ function StudioView({ settingsAt, setSettingsAt }: {
         phase: 'waiting',
         restoreOfficialPreviewHidden: previewHiddenByRole.official,
         restoreCamera: false,
+        autoReturn: true,
+        silent: false,
+        retryCount: 0,
         syncAttempted: false,
         officialRevision: session.sourceRevision('official'),
       })
@@ -473,6 +575,9 @@ function StudioView({ settingsAt, setSettingsAt }: {
           phase: 'waiting',
           restoreOfficialPreviewHidden: previewHiddenByRole.official,
           restoreCamera: false,
+          autoReturn: true,
+          silent: false,
+          retryCount: 0,
           syncAttempted: false,
           officialRevision: session.sourceRevision('official'),
         })
@@ -638,7 +743,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
                     fitStage={split}
                     safeInsets={stageInsets}
                     onUpscaleState={setCameraUpscale}
-                    onActivate={snapshot.media.official.status !== 'empty' ? enterOfficialFallback : undefined}
+                    onActivate={snapshot.media.official.status !== 'empty' ? () => enterOfficialFallback() : undefined}
                     attention={officialUnhealthy}
                     activateHint={cameraActivateHint(officialHealth)}
                   />

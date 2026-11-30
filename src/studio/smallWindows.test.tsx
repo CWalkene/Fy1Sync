@@ -539,17 +539,133 @@ describe('secondary preview (.pip) drag, 8-way resize, persistence, and concise 
 
     await waitFor(() => expect(syncSpy).toHaveBeenCalledTimes(1))
     expect(syncSpy).toHaveBeenCalledWith({ silentSuccess: true })
-    await waitFor(() => {
-      expect(within(officialPip).getByRole('status')).toHaveTextContent('已同步 · 点击切回')
-    })
-
-    // Clicking the YouTube preview switches back to official, restores hidden commentary PiP, and shows camera again.
-    fireEvent.click(screen.getByRole('button', { name: '将画面切换为主画面' }))
+    // Once recovery sync succeeds, Studio automatically returns to official and restores hidden commentary PiP & camera.
     await waitFor(() => expect(session.snapshot.mainRole).toBe('official'))
     expect(container.querySelector('.pip')).toBeNull()
     await waitFor(() => expect(container.querySelector('.camera-overlay')).not.toBeNull())
 
     unmount()
+  })
+
+  it('automatically falls back to commentary when official stalls, then returns to official after recovery sync', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const session = makeSession()
+      await session.loadSource('official', {
+        kind: 'test', url: '/test-sources/official.mp4', input: 'official', label: 'YouTube 直播', loop: true, viaProxy: false, platform: 'youtube',
+      })
+      await session.loadSource('commentary', {
+        kind: 'test', url: '/test-sources/commentary.mp4', input: 'commentary', label: '斗鱼 6657', loop: true, viaProxy: false, platform: 'douyu',
+      })
+      primeMediaElement(session.engine.element('official'))
+      primeMediaElement(session.engine.element('commentary'))
+      await session.setPlaying(true)
+      session.flush()
+
+      const syncSpy = vi.spyOn(session, 'syncNow').mockResolvedValue({
+        phase: 'done',
+        dryRun: false,
+        estimate: null,
+        plan: null,
+        applied: true,
+        appliedRewind: { official: 0, commentary: 0 },
+        failure: null,
+        divergence: 0,
+        samples: { official: 24, commentary: 24 },
+        jumps: { official: 0, commentary: 0 },
+        startedAt: 1,
+        finishedAt: 2,
+      })
+
+      const { container, unmount } = render(
+        <SessionProvider session={session}>
+          <Studio />
+        </SessionProvider>,
+      )
+      await act(async () => { await Promise.resolve() })
+      expect(session.snapshot.mainRole).toBe('official')
+      const noticesBefore = session.snapshot.notices.length
+
+      // Official stream starts buffering while commentary stays healthy.
+      const officialVideo = session.engine.element('official')
+      Object.defineProperty(officialVideo, 'readyState', { value: 2, configurable: true })
+      act(() => {
+        officialVideo.dispatchEvent(new Event('waiting'))
+      })
+
+      // Brief buffering (< 1.5s) does not prematurely flip the main screen.
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+      expect(session.snapshot.mainRole).toBe('official')
+
+      // Sustained stall silently switches mainRole to commentary without toasts or popping a preview PiP.
+      await act(async () => { await vi.advanceTimersByTimeAsync(600) })
+      await waitFor(() => expect(session.snapshot.mainRole).toBe('commentary'))
+      expect(container.querySelector('.pip')).toBeNull()
+      expect(session.snapshot.notices).toHaveLength(noticesBefore)
+      expect(syncSpy).not.toHaveBeenCalled()
+
+      // Official stream recovers -> silently syncs -> automatically returns to official without toasts.
+      Object.defineProperty(officialVideo, 'readyState', { value: 4, configurable: true })
+      act(() => {
+        officialVideo.dispatchEvent(new Event('canplaythrough'))
+        officialVideo.dispatchEvent(new Event('playing'))
+      })
+
+      await waitFor(() => expect(syncSpy).toHaveBeenCalledTimes(1))
+      expect(syncSpy).toHaveBeenCalledWith({ silentSuccess: true, silentFailure: true })
+      await waitFor(() => expect(session.snapshot.mainRole).toBe('official'))
+      expect(container.querySelector('.pip')).toBeNull()
+      expect(session.snapshot.notices).toHaveLength(noticesBefore)
+
+      unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('respects manual return to an unhealthy official stream until it becomes healthy again', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const session = makeSession()
+      await session.loadSource('official', {
+        kind: 'test', url: '/test-sources/official.mp4', input: 'official', label: 'YouTube 直播', loop: true, viaProxy: false, platform: 'youtube',
+      })
+      await session.loadSource('commentary', {
+        kind: 'test', url: '/test-sources/commentary.mp4', input: 'commentary', label: '斗鱼 6657', loop: true, viaProxy: false, platform: 'douyu',
+      })
+      primeMediaElement(session.engine.element('official'))
+      primeMediaElement(session.engine.element('commentary'))
+      await session.setPlaying(true)
+      session.flush()
+
+      const { unmount } = render(
+        <SessionProvider session={session}>
+          <Studio />
+        </SessionProvider>,
+      )
+      await act(async () => { await Promise.resolve() })
+
+      const officialVideo = session.engine.element('official')
+      Object.defineProperty(officialVideo, 'readyState', { value: 2, configurable: true })
+      act(() => {
+        officialVideo.dispatchEvent(new Event('waiting'))
+      })
+      await act(async () => { await vi.advanceTimersByTimeAsync(1600) })
+      await waitFor(() => expect(session.snapshot.mainRole).toBe('commentary'))
+
+      // Viewer explicitly reveals the official preview and swaps back while it is still buffering.
+      fireEvent.click(screen.getByRole('button', { name: '显示画面小画面' }))
+      fireEvent.click(screen.getByRole('button', { name: '将画面切换为主画面' }))
+      await waitFor(() => expect(session.snapshot.mainRole).toBe('official'))
+
+      // Studio must not immediately kick the viewer back to commentary during the same stall.
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+      expect(session.snapshot.mainRole).toBe('official')
+
+      unmount()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('rescues a persisted .pip trapped under the dock/topbar, prevents dragging into chrome, and supports reset after hiding', async () => {

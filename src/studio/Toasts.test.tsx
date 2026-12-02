@@ -15,7 +15,11 @@ function matchingRules(relativePath: string, matcher: (selector: string) => bool
 }
 
 const state = vi.hoisted(() => ({ notices: [] as Notice[], session: { dismissNotice: vi.fn() } }))
-vi.mock('../app/SessionContext', () => ({ useSession: () => state.session, useSessionSnapshot: () => state }))
+vi.mock('../app/SessionContext', () => ({
+  useSession: () => state.session,
+  useSessionSnapshot: () => state,
+  useSessionSelector: <T,>(selector: (snapshot: typeof state) => T) => selector(state),
+}))
 afterEach(() => { cleanup(); vi.useRealTimers(); state.session.dismissNotice.mockClear() })
 
 describe('error notifications', () => {
@@ -39,6 +43,23 @@ describe('error notifications', () => {
     fireEvent.click(screen.getByRole('button', { name: '收起原始错误' }))
     act(() => { vi.advanceTimersByTime(9000) })
     expect(state.session.dismissNotice).toHaveBeenCalledWith(1)
+  })
+  it('tracks dismissal timers per notice without resetting existing notices when a new notice arrives', () => {
+    vi.useFakeTimers()
+    state.notices = [{ id: 1, kind: 'info', text: '第一条提示', at: 1 }]
+    const { rerender } = render(<Toasts />)
+    act(() => { vi.advanceTimersByTime(2500) })
+    expect(state.session.dismissNotice).not.toHaveBeenCalled()
+    state.notices = [
+      { id: 2, kind: 'info', text: '第二条提示', at: 2 },
+      { id: 1, kind: 'info', text: '第一条提示', at: 1 },
+    ]
+    rerender(<Toasts />)
+    act(() => { vi.advanceTimersByTime(1000) })
+    expect(state.session.dismissNotice).toHaveBeenCalledTimes(1)
+    expect(state.session.dismissNotice).toHaveBeenCalledWith(1)
+    act(() => { vi.advanceTimersByTime(2500) })
+    expect(state.session.dismissNotice).toHaveBeenCalledWith(2)
   })
   it('keeps different causes with the same summary separate and displays the latest notices', () => {
     state.notices = [4, 3, 2, 1].map(id => ({ id, kind: 'error', text: '读取失败', at: id, detail: { status: 500 + id } }))

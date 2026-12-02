@@ -8,7 +8,14 @@ const atEnd = (layout: Layout) => layout.height - layout.viewport - layout.top <
 const sameSize = (a: Layout, b: Layout) => a.height === b.height && a.viewport === b.viewport && a.width === b.width
 
 /** Following is user intent, not a transient gap while measured rows or the viewport resize. */
-export function useChatFollow(scroller: RefObject<HTMLDivElement | null>, port: ScrollPort, total: number, count: number, room: string | null) {
+export function useChatFollow(
+  scroller: RefObject<HTMLDivElement | null>,
+  port: ScrollPort,
+  total: number,
+  count: number,
+  room: string | null,
+  measuredHeight?: number,
+) {
   const following = useRef(true)
   const intentUp = useRef(false)
   const dragging = useRef(false)
@@ -72,8 +79,8 @@ export function useChatFollow(scroller: RefObject<HTMLDivElement | null>, port: 
     seen.current = { total, room }
   }, [total, count, room])
 
-  // Every committed measurement can move the end, even with a fixed-length trimmed history.
-  useLayoutEffect(restore)
+  // Re-pin only when the list's items, room, or measured height change.
+  useLayoutEffect(restore, [restore, total, count, room, measuredHeight])
   useLayoutEffect(() => {
     const node = scroller.current
     if (!node) return

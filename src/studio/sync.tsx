@@ -12,7 +12,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { useSession, useSessionSnapshot } from '../app/SessionContext'
+import { useSession, useSessionSelector, useSessionSnapshot } from '../app/SessionContext'
 import { shortcutTitle } from '../app/shortcuts'
 import type { PlaybackRecoveryInfo, Session } from '../app/session'
 import { MAX_OFFSET_SECONDS, type SourceRole } from '../core/types'
@@ -52,9 +52,9 @@ export function useNudge(): (direction: 'early' | 'late', size: number) => void 
   // Holding a button steps faster than the session settles each offset, so build on a
   // running total rather than on the last value the session reported back.
   const pending = useRef<number | null>(null)
-  const snapshot = useSessionSnapshot()
-  useEffect(() => { pending.current = null }, [snapshot.requestedOffsetSeconds])
-  return (direction, size) => {
+  const requestedOffsetSeconds = useSessionSelector((s) => s.requestedOffsetSeconds)
+  useEffect(() => { pending.current = null }, [requestedOffsetSeconds])
+  return useCallback((direction, size) => {
     // An offset between two sides needs two sides; with one missing there is nothing to move.
     const media = session.snapshot.media
     if (media.official.status === 'empty' || media.commentary.status === 'empty') return
@@ -64,7 +64,7 @@ export function useNudge(): (direction: 'early' | 'late', size: number) => void 
     if (next === base) return
     pending.current = next
     void session.applyOffset(next)
-  }
+  }, [session])
 }
 
 export function SyncCapsule(): React.ReactNode {

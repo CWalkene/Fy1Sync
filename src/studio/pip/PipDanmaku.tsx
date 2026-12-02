@@ -193,7 +193,13 @@ export function PipDanmaku({ video, room, preferences, drawing, resetKey, onProb
         if (result.kind === 'merge') {
           for (const item of layer.current?.items ?? []) {
             if (item.data.groupId !== result.groupId) continue
-            item.node.textContent = `${item.data.text} ×${result.count}`
+            let countNode = item.node.querySelector<HTMLSpanElement>(':scope > .danmaku-count')
+            if (!countNode) {
+              countNode = document.createElement('span')
+              countNode.className = 'danmaku-count'
+              item.node.appendChild(countNode)
+            }
+            countNode.textContent = ` ×${result.count}`
             layer.current?.refit(item)
           }
           continue

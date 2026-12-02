@@ -8,7 +8,7 @@
  * stage-relative position and width persist across reloads.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import { useSession } from '../app/SessionContext'
 import { TWITCH_COMMERCIAL_BREAK_BADGE, TWITCH_COMMERCIAL_BREAK_NOTICE } from '../core/commercialBreak'
 import type { SourceRole } from '../core/types'
@@ -74,7 +74,9 @@ export function clearPreviewWindow(storage: PreviewStorage | null = defaultStora
   }
 }
 
-export function PreviewPip({
+const CLICK_SUPPRESS_WINDOW_MS = 150
+
+export const PreviewPip = memo(function PreviewPip({
   role,
   mountRef,
   stageRef,
@@ -106,8 +108,7 @@ export function PreviewPip({
   const [saved, setSaved] = useState<AspectWindow | null>(() => loadPreviewWindow())
   const [draft, setDraft] = useState<AspectWindow | null>(null)
   const prevResetToken = useRef(resetToken)
-  const suppressClick = useRef(false)
-  const suppressTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const suppressClickUntil = useRef(0)
 
   const gesture = useRef<{
     mode: 'move' | ResizeHandle
@@ -127,7 +128,6 @@ export function PreviewPip({
 
   useEffect(() => () => {
     if (gesture.current?.frame != null) cancelAnimationFrame(gesture.current.frame)
-    if (suppressTimer.current !== null) clearTimeout(suppressTimer.current)
     gesture.current = null
     clearStageDragging()
   }, [clearStageDragging])
@@ -147,7 +147,11 @@ export function PreviewPip({
   useEffect(() => {
     const node = stageRef.current
     if (!node) return
-    const measure = (): void => setStage({ width: node.clientWidth, height: node.clientHeight })
+    const measure = (): void => setStage(prev =>
+      prev.width === node.clientWidth && prev.height === node.clientHeight
+        ? prev
+        : { width: node.clientWidth, height: node.clientHeight },
+    )
     measure()
     if (typeof ResizeObserver === 'undefined') return
     const observer = new ResizeObserver(measure)
@@ -205,7 +209,7 @@ export function PreviewPip({
     if (!state.started) {
       if (Math.hypot(dxPx, dyPx) < DRAG_THRESHOLD_PX) return
       state.started = true
-      suppressClick.current = true
+      suppressClickUntil.current = performance.now() + CLICK_SUPPRESS_WINDOW_MS
       try { swapRef.current?.setPointerCapture?.(state.pointerId) } catch { /* Window listeners remain active. */ }
       markDragging()
       setDraft(state.origin)
@@ -239,8 +243,7 @@ export function PreviewPip({
     setDraft(null)
     if (state.started && state.next) {
       commit(state.next)
-      if (suppressTimer.current !== null) clearTimeout(suppressTimer.current)
-      suppressTimer.current = setTimeout(() => { suppressClick.current = false; suppressTimer.current = null }, 0)
+      suppressClickUntil.current = performance.now() + CLICK_SUPPRESS_WINDOW_MS
     }
   }, [clearStageDragging, commit])
 
@@ -360,8 +363,8 @@ export function PreviewPip({
         onPointerDown={beginMove}
         onLostPointerCapture={finishGesture}
         onClick={(event) => {
-          if (suppressClick.current) {
-            suppressClick.current = false
+          if (performance.now() < suppressClickUntil.current) {
+            suppressClickUntil.current = 0
             event.preventDefault()
             return
           }
@@ -402,4 +405,4 @@ export function PreviewPip({
       </div>
     </div>
   )
-}
+})

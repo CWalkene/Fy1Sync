@@ -14,8 +14,8 @@
  *   text — releases the danmaku and drags the camera window smoothly.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { useSession, useSessionSnapshot } from '../app/SessionContext'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
+import { useSession, useSessionSelector } from '../app/SessionContext'
 import { useAnimationFrame } from '../app/hooks'
 import type { CameraConfig, CameraWindow } from '../app/camera'
 import { normalizeWindow } from '../app/camera'
@@ -48,7 +48,9 @@ interface Props {
   attention?: boolean
 }
 
-export function CameraOverlay({
+const CLICK_SUPPRESS_WINDOW_MS = 150
+
+export const CameraOverlay = memo(function CameraOverlay({
   config,
   onWindow,
   stageRef,
@@ -60,16 +62,14 @@ export function CameraOverlay({
   attention = false,
 }: Props): React.ReactNode {
   const session = useSession()
-  const { settings } = useSessionSnapshot()
-  const belowDanmaku = settings.danmaku.danmakuOverCamera
+  const belowDanmaku = useSessionSelector((s) => s.settings.danmaku.danmakuOverCamera)
   const canvas = useRef<HTMLCanvasElement | null>(null)
   const [stage, setStage] = useState({ width: 0, height: 0 })
   const [draft, setDraft] = useState<CameraWindow | null>(null)
   const box = useRef<HTMLDivElement | null>(null)
   const bodyRef = useRef<HTMLDivElement | null>(null)
   const handlesRef = useRef<HTMLDivElement | null>(null)
-  const suppressClick = useRef(false)
-  const suppressTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const suppressClickUntil = useRef(0)
   const drag = useRef<{
     mode: 'move' | ResizeHandle
     pointerId: number
@@ -89,7 +89,6 @@ export function CameraOverlay({
 
   useEffect(() => () => {
     if (drag.current?.frame != null) cancelAnimationFrame(drag.current.frame)
-    if (suppressTimer.current !== null) clearTimeout(suppressTimer.current)
     drag.current = null
     clearStageDragging()
   }, [clearStageDragging])
@@ -97,7 +96,11 @@ export function CameraOverlay({
   useEffect(() => {
     const node = stageRef.current
     if (!node) return
-    const measure = (): void => setStage({ width: node.clientWidth, height: node.clientHeight })
+    const measure = (): void => setStage(prev =>
+      prev.width === node.clientWidth && prev.height === node.clientHeight
+        ? prev
+        : { width: node.clientWidth, height: node.clientHeight },
+    )
     measure()
     if (typeof ResizeObserver === 'undefined') return
     const observer = new ResizeObserver(measure)
@@ -162,7 +165,7 @@ export function CameraOverlay({
     if (!state.started) {
       if (Math.hypot(dxPx, dyPx) < DRAG_THRESHOLD_PX) return
       state.started = true
-      suppressClick.current = true
+      suppressClickUntil.current = performance.now() + CLICK_SUPPRESS_WINDOW_MS
       try { bodyRef.current?.setPointerCapture?.(state.pointerId) } catch { /* Window listeners stay active. */ }
       markDragging()
     }
@@ -191,8 +194,7 @@ export function CameraOverlay({
     setDraft(null)
     if (state.started && state.next) {
       onWindow(state.next)
-      if (suppressTimer.current !== null) clearTimeout(suppressTimer.current)
-      suppressTimer.current = setTimeout(() => { suppressClick.current = false; suppressTimer.current = null }, 0)
+      suppressClickUntil.current = performance.now() + CLICK_SUPPRESS_WINDOW_MS
     }
   }, [clearStageDragging, onWindow])
 
@@ -259,7 +261,7 @@ export function CameraOverlay({
         const started = pending
         pending = null
         markDragging()
-        suppressClick.current = true
+        suppressClickUntil.current = performance.now() + CLICK_SUPPRESS_WINDOW_MS
         try { bodyRef.current?.setPointerCapture?.(event.pointerId) } catch { /* Fallback window listeners stay active. */ }
         drag.current = { mode: 'move', pointerId: event.pointerId, x: started.x, y: started.y, origin: started.origin, started: true, next: null, frame: null }
         stepGesture(event.clientX, event.clientY)
@@ -379,8 +381,8 @@ export function CameraOverlay({
         onLostPointerCapture={end}
         onClick={(event) => {
           if (!onActivate) return
-          if (suppressClick.current) {
-            suppressClick.current = false
+          if (performance.now() < suppressClickUntil.current) {
+            suppressClickUntil.current = 0
             event.preventDefault()
             return
           }
@@ -413,7 +415,7 @@ export function CameraOverlay({
       </div>
     </div>
   )
-}
+})
 
 /** Keep the whole window inside the usable stage area. */
 export function clampWindow(

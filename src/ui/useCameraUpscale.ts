@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { useSession, useSessionSnapshot } from '../app/SessionContext'
+import { useSession, useSessionSelector } from '../app/SessionContext'
 import type { CameraConfig } from '../app/camera'
 import type { CameraUpscaleTier } from '../app/settings'
 import { CameraUpscaler, probeWebGpu } from '../media/upscale/renderer'
@@ -16,11 +16,20 @@ export const INITIAL_UPSCALE_STATE: CameraUpscaleState = { supported: false, mod
 /** The cap belongs to the watching session, including overlay hide/show and room changes. */
 const limits = new WeakMap<object, { choice: CameraUpscaleTier; cap: CameraUpscaleTier; retries: number }>()
 
+function ensureLimit(session: object, choice: CameraUpscaleTier) {
+  let limit = limits.get(session)
+  if (!limit || limit.choice !== choice) {
+    limit = { choice, cap: choice, retries: limit?.retries ?? 0 }
+    limits.set(session, limit)
+  }
+  return limit
+}
+
 export function useCameraUpscale(config: CameraConfig, cssWidth: number, cssHeight: number) {
   const session = useSession()
-  const snapshot = useSessionSnapshot()
-  const choice = snapshot.settings.cameraUpscale
-  const source = snapshot.media.commentary.descriptor
+  const choice = useSessionSelector((s) => s.settings.cameraUpscale)
+  const source = useSessionSelector((s) => s.media.commentary.descriptor)
+  const pipPresentationReduced = useSessionSelector((s) => s.pipPresentationReduced)
   const video = session.engine.element('commentary')
   const canvas = useRef<HTMLCanvasElement | null>(null)
   const renderer = useRef<CameraUpscaler | null>(null)
@@ -29,13 +38,14 @@ export function useCameraUpscale(config: CameraConfig, cssWidth: number, cssHeig
   const [failed, setFailed] = useState(false)
   const [revision, setRevision] = useState(0)
   const [state, setState] = useState<CameraUpscaleState>(INITIAL_UPSCALE_STATE)
-  let limit = limits.get(session)
-  if (!limit || limit.choice !== choice) {
-    limit = { choice, cap: choice, retries: limit?.retries ?? 0 }
-    limits.set(session, limit)
-  }
-  const tier = limit.cap
-  const active = supported && !failed && config.enabled && !snapshot.pipPresentationReduced && tier !== 'off'
+
+  useEffect(() => {
+    ensureLimit(session, choice)
+  }, [session, choice])
+
+  const stored = limits.get(session)
+  const tier = stored && stored.choice === choice ? stored.cap : choice
+  const active = supported && !failed && config.enabled && !pipPresentationReduced && tier !== 'off'
   const current = useRef({ config, cssWidth, cssHeight, tier })
   current.current = { config, cssWidth, cssHeight, tier }
 
@@ -84,13 +94,13 @@ export function useCameraUpscale(config: CameraConfig, cssWidth: number, cssHeig
       },
       onDowngrade: (next) => {
         if (cancelled) return
-        limits.get(session)!.cap = next
+        ensureLimit(session, choice).cap = next
         session.notice('warn', next === 'off' ? '摄像头超分负载过高，已关闭' : '摄像头超分负载过高，已降为省电')
         setRevision(value => value + 1)
       },
       onFailure: (reason) => {
         if (cancelled) return
-        const entry = limits.get(session)!
+        const entry = ensureLimit(session, choice)
         setState({ supported: true, mode: '2d', tier: 'off', reason })
         if (reason === 'device-lost' && entry.retries++ === 0) setRevision(value => value + 1)
         else setFailed(true)
@@ -128,7 +138,7 @@ export function useCameraUpscale(config: CameraConfig, cssWidth: number, cssHeig
     }
   }, [config.crop, cssWidth, cssHeight, tier, video, active, revision])
 
-  const reason = !supported ? (checked || failed ? 'unsupported' : 'initializing') : snapshot.pipPresentationReduced ? 'low-power'
+  const reason = !supported ? (checked || failed ? 'unsupported' : 'initializing') : pipPresentationReduced ? 'low-power'
     : tier === 'off' ? (choice === 'off' ? 'off' : 'overload') : failed ? state.reason : !config.enabled ? 'hidden' : null
   return {
     canvas,

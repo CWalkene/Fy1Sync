@@ -77,11 +77,20 @@ export function useStudioComposer({ connected, room }: { connected: boolean; roo
   const inFlight = useRef<SendOperation | null>(null)
   const cooldown = useRef<number | null>(null)
   const deliveryWatch = useRef(0)
+  const deliveryTimer = useRef<number | null>(null)
+
+  const clearDeliveryTimer = useCallback(() => {
+    if (deliveryTimer.current !== null) {
+      window.clearTimeout(deliveryTimer.current)
+      deliveryTimer.current = null
+    }
+  }, [])
 
   const resetContext = useCallback(() => {
     contextVersion.current++
     draftVersion.current++
     deliveryWatch.current++
+    clearDeliveryTimer()
     draftRef.current = ''
     cooldown.current = null
     setDraftState('')
@@ -89,7 +98,7 @@ export function useStudioComposer({ connected, room }: { connected: boolean; roo
     setDelivery(null)
     setDeliveryError(null)
     setNextAllowedAt(null)
-  }, [])
+  }, [clearDeliveryTimer])
 
   const applyAccountsSnapshot = useCallback((snapshot: DouyuAccountsSnapshot) => {
     const selected = snapshot.accounts.find((item) => item.id === snapshot.activeAccountId)
@@ -186,12 +195,13 @@ export function useStudioComposer({ connected, room }: { connected: boolean; roo
       taskRevision.current++
       contextVersion.current++
       deliveryWatch.current++
+      clearDeliveryTimer()
       unsubscribeAccounts()
       unsubscribe()
       unsubscribeLogin()
       window.removeEventListener('focus', refresh)
     }
-  }, [applyAccountsSnapshot, refreshAccounts, resetContext])
+  }, [applyAccountsSnapshot, clearDeliveryTimer, refreshAccounts, resetContext])
 
   // Prefix and suffix: subscribe first, then read, and let a newer event win.
   useEffect(() => {
@@ -254,6 +264,7 @@ export function useStudioComposer({ connected, room }: { connected: boolean; roo
   /** Follow one delivery record until it settles or its deadline passes. Never resends. */
   const watchDelivery = useCallback((accountId: string, room: string, id: string, operation: SendOperation, outcome: DouyuMessageOutcome) => {
     const watch = ++deliveryWatch.current
+    clearDeliveryTimer()
     const poll = async (): Promise<void> => {
       if (!mounted.current || watch !== deliveryWatch.current || operation.context !== contextVersion.current) return
       const result = await apiClient.feature('getDouyuDelivery', { accountId, id }).catch(caught => ({ ok: false as const, ...displayError(caught, '无法读取弹幕发送回执') }))
@@ -269,10 +280,16 @@ export function useStudioComposer({ connected, room }: { connected: boolean; roo
         if (operation.draftVersion !== null && operation.draftVersion === draftVersion.current) setDraft('')
       }
       const settled = evidence.roomEcho !== 'pending' || evidence.gateway === 'rejected'
-      if (!settled && Date.now() < evidence.deadlineAt) window.setTimeout(() => void poll(), DELIVERY_POLL_MS)
+      if (!settled && Date.now() < evidence.deadlineAt) {
+        clearDeliveryTimer()
+        deliveryTimer.current = window.setTimeout(() => {
+          deliveryTimer.current = null
+          void poll()
+        }, DELIVERY_POLL_MS)
+      }
     }
     void poll()
-  }, [setDraft])
+  }, [clearDeliveryTimer, setDraft])
 
   const send = useCallback(async (text: string, mode: SendMode, fromDraft: boolean) => {
     const current = currentContext.current
@@ -286,6 +303,7 @@ export function useStudioComposer({ connected, room }: { connected: boolean; roo
     setDelivery(null)
     setDeliveryError(null)
     deliveryWatch.current++
+    clearDeliveryTimer()
     const accountId = current.account.id
     try {
       const response = await apiClient.feature('sendComposedDouyuMessage', { accountId, room: current.room, text, color: 0, mode })
@@ -309,7 +327,7 @@ export function useStudioComposer({ connected, room }: { connected: boolean; roo
         if (mounted.current) setPending(false)
       }
     }
-  }, [composed, setDraft, watchDelivery])
+  }, [clearDeliveryTimer, composed, setDraft, watchDelivery])
 
   const remaining = nextAllowedAt === null ? 0 : Math.max(0, Math.ceil((nextAllowedAt - now) / 1000))
   const blockedReason = problem || (pending ? '正在处理上一条发送…' : remaining > 0 ? `请在 ${remaining} 秒后发送` : null)

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { DOUYU_LOTTERY_POLL_MS, type DouyuLotterySnapshot } from '../../../server/douyu/douyuLotteryTypes'
 import type { ChatMessage } from '../../../server/danmaku/types'
 import type { ApiResult } from '../../app/apiClient'
@@ -32,9 +32,15 @@ interface Observation {
 
 const reminded = new Set<string>()
 
+function computeRemainingMs(observation: Observation | null, nowMonotonic: number): number {
+  const snapshot = observation?.snapshot
+  if (!observation || !snapshot?.activity || snapshot.serverNow === null || snapshot.status !== 'active') return 0
+  return Math.max(0, snapshot.activity.endsAt - snapshot.serverNow - Math.max(0, nowMonotonic - observation.monotonicAt))
+}
+
 export function useDouyuLottery(room: string | null, connected: boolean, actions: DouyuLotteryActions) {
   const [observation, setObservation] = useState<Observation | null>(null)
-  const [clock, setClock] = useState(() => performance.now())
+  const [expiredFor, setExpiredFor] = useState<Observation | null>(null)
   const [remindersEnabled, setRemindersEnabled] = useState(false)
   const latest = useRef(actions)
   latest.current = actions
@@ -42,6 +48,7 @@ export function useDouyuLottery(room: string | null, connected: boolean, actions
 
   useEffect(() => {
     setObservation(null)
+    setExpiredFor(null)
     if (!activeRoom || !connected) return
     let live = true
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -49,10 +56,10 @@ export function useDouyuLottery(room: string | null, connected: boolean, actions
       const result = await Promise.resolve().then(() => latest.current.read(activeRoom)).catch(() => null)
       if (!live) return
       const monotonicAt = performance.now()
-      setClock(monotonicAt)
       const snapshot: DouyuLotterySnapshot = result?.ok && result.value.room === activeRoom ? result.value
         : { room: activeRoom, status: 'unavailable', activity: null, serverNow: null }
       setObservation({ snapshot, monotonicAt, wallAt: Date.now() })
+      setExpiredFor(null)
       timer = setTimeout(() => { void poll() }, DOUYU_LOTTERY_POLL_MS)
     }
     void poll()
@@ -61,29 +68,55 @@ export function useDouyuLottery(room: string | null, connected: boolean, actions
 
   const current = connected && observation?.snapshot.room === activeRoom ? observation : null
   const snapshot = current?.snapshot
-  const remainingMs = current && snapshot?.activity && snapshot.serverNow !== null
-    ? Math.max(0, snapshot.activity.endsAt - snapshot.serverNow - Math.max(0, clock - current.monotonicAt)) : 0
-  const activity = remainingMs > 0 && snapshot?.status === 'active' ? snapshot.activity : null
+  const initialRemainingMs = current && expiredFor !== current ? computeRemainingMs(current, performance.now()) : 0
+  const activity = initialRemainingMs > 0 && snapshot?.status === 'active' ? snapshot.activity : null
   const activityKey = activity ? `${activity.room}:${activity.id}` : null
+
   useEffect(() => {
-    if (!activityKey) return
-    const timer = setInterval(() => setClock(performance.now()), 500)
-    return () => clearInterval(timer)
-  }, [activityKey])
+    if (!current || !activity || initialRemainingMs <= 0) return
+    const timer = setTimeout(() => setExpiredFor(current), initialRemainingMs)
+    return () => clearTimeout(timer)
+  }, [current, activity, initialRemainingMs])
+
   useEffect(() => {
     if (!remindersEnabled || !activityKey || !activity || reminded.has(activityKey) || reminded.size >= 512) return
     reminded.add(activityKey)
     return latest.current.notify(`斗鱼主播抽奖 ${activity.prize}，参与条件可在官方房间查看`)
   }, [activityKey, remindersEnabled])
 
-  return {
-    activity, remainingMs, remindersEnabled, setRemindersEnabled,
-    phase: !connected || !activeRoom ? 'disconnected' : activity ? 'active'
-      : snapshot?.status === 'unavailable' ? 'unavailable' : snapshot ? 'empty' : 'loading',
-    matchCommand: (message: DouyuLotteryCommandMessage) => current && activity
-      ? matchDouyuLotteryCommand(current.snapshot, current.wallAt, message) : null,
-    openOfficialRoom: actions.openOfficialRoom,
-  }
+  const currentRef = useRef<Observation | null>(null)
+  currentRef.current = current
+
+  const matchCommand = useCallback((message: DouyuLotteryCommandMessage) => {
+    const obs = currentRef.current
+    if (!obs || computeRemainingMs(obs, performance.now()) <= 0) return null
+    return matchDouyuLotteryCommand(obs.snapshot, obs.wallAt, message)
+  }, [])
+
+  const openOfficialRoom = useCallback(
+    (targetRoom: string, activityId: string) => latest.current.openOfficialRoom(targetRoom, activityId),
+    [],
+  )
+
+  const timing = useMemo(() => (
+    current && snapshot?.activity && snapshot.serverNow !== null
+      ? { endsAt: snapshot.activity.endsAt, serverNow: snapshot.serverNow, monotonicAt: current.monotonicAt }
+      : null
+  ), [current, snapshot])
+
+  const phase = !connected || !activeRoom ? 'disconnected' : activity ? 'active'
+    : snapshot?.status === 'unavailable' ? 'unavailable' : snapshot ? 'empty' : 'loading'
+
+  return useMemo(() => ({
+    activity,
+    remainingMs: initialRemainingMs,
+    timing,
+    remindersEnabled,
+    setRemindersEnabled,
+    phase,
+    matchCommand,
+    openOfficialRoom,
+  }), [activity, initialRemainingMs, timing, remindersEnabled, phase, matchCommand, openOfficialRoom])
 }
 
 export type DouyuLotteryView = ReturnType<typeof useDouyuLottery>
@@ -104,7 +137,18 @@ export function DouyuLotteryCard({ view }: { view: DouyuLotteryView }): ReactNod
 function LotteryDetails({ view, activity }: { view: DouyuLotteryView; activity: NonNullable<DouyuLotteryView['activity']> }): ReactNode {
   const [opening, setOpening] = useState(false)
   const [error, setError] = useState(false)
-  const seconds = Math.ceil(view.remainingMs / 1000)
+  const [clock, setClock] = useState(() => performance.now())
+  const timing = view.timing
+  useEffect(() => {
+    if (!timing) return
+    setClock(performance.now())
+    const timer = setInterval(() => setClock(performance.now()), 500)
+    return () => clearInterval(timer)
+  }, [timing])
+  const remainingMs = timing
+    ? Math.max(0, timing.endsAt - timing.serverNow - Math.max(0, clock - timing.monotonicAt))
+    : view.remainingMs
+  const seconds = Math.ceil(remainingMs / 1000)
   const countdown = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
   const cost = activity.cost
   const open = async () => {

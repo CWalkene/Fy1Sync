@@ -8,9 +8,9 @@ let frames: Map<number, FrameRequestCallback>
 let nextFrame: number
 let resize: ResizeObserverCallback | null
 const port = { scrollToEnd: vi.fn(), cancelScroll: vi.fn() }
-function Fixture({ total = 40, count = 40, room = '288016' }: { total?: number; count?: number; room?: string }) {
+function Fixture({ total = 40, count = 40, room = '288016', measuredHeight = geometry.height }: { total?: number; count?: number; room?: string; measuredHeight?: number }) {
   const node = useRef<HTMLDivElement>(null)
-  const follow = useChatFollow(node, port, total, count, room)
+  const follow = useChatFollow(node, port, total, count, room, measuredHeight)
   return <>
     <div ref={node} role="log" tabIndex={0} onScroll={follow.onScroll} />
     <output aria-label="未读">{follow.unread}</output>

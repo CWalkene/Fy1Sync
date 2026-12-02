@@ -8,7 +8,7 @@
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { apiClient } from '../app/apiClient'
-import { useSession, useSessionSnapshot } from '../app/SessionContext'
+import { useSession, useSessionSelector } from '../app/SessionContext'
 import { youtubeResolveQuality } from '../app/settings'
 import { hasDirectOptions, validateDirectOptions, type DirectStreamOptions } from '../core/directStream'
 import { parseSourceInput, PLATFORM_LABEL, toDescriptor } from '../core/mediaSources'
@@ -154,7 +154,20 @@ export function SourceLoaderProvider({ children, onOpenSettings }: {
 }): React.ReactNode {
   const session = useSession()
   const [state, setState] = useState<Record<SourceRole, RoleLoad>>({ official: IDLE, commentary: IDLE })
-  const snapshot = useSessionSnapshot()
+  const mediaSlice = useSessionSelector(
+    (s) => ({
+      officialStatus: s.media.official.status,
+      officialDescriptor: s.media.official.descriptor,
+      commentaryStatus: s.media.commentary.status,
+      commentaryDescriptor: s.media.commentary.descriptor,
+    }),
+    (a, b) =>
+      a.officialStatus === b.officialStatus
+      && a.officialDescriptor === b.officialDescriptor
+      && a.commentaryStatus === b.commentaryStatus
+      && a.commentaryDescriptor === b.commentaryDescriptor,
+  )
+  const roomName = useSessionSelector((s) => s.danmaku.roomName ?? s.danmaku.room)
   const [previousSources, setPreviousSources] = useState(loadLastSources)
   const previous = useRef(previousSources)
   const [restoring, setRestoring] = useState(false)
@@ -171,8 +184,11 @@ export function SourceLoaderProvider({ children, onOpenSettings }: {
 
   useEffect(() => {
     const next = { ...previous.current }
-    for (const role of SOURCE_ROLES) {
-      const media = snapshot.media[role]
+    const entries: Array<[SourceRole, { status: string; descriptor: MediaDescriptor | null }]> = [
+      ['official', { status: mediaSlice.officialStatus, descriptor: mediaSlice.officialDescriptor }],
+      ['commentary', { status: mediaSlice.commentaryStatus, descriptor: mediaSlice.commentaryDescriptor }],
+    ]
+    for (const [role, media] of entries) {
       if (media.status !== 'ready' || !media.descriptor) continue
       const source = lastSource(media.descriptor)
       if (source) next[role] = source
@@ -182,7 +198,7 @@ export function SourceLoaderProvider({ children, onOpenSettings }: {
     previous.current = next
     saveLastSources(next)
     setPreviousSources(next)
-  }, [snapshot.media.official.status, snapshot.media.official.descriptor, snapshot.media.commentary.status, snapshot.media.commentary.descriptor])
+  }, [mediaSlice.officialStatus, mediaSlice.officialDescriptor, mediaSlice.commentaryStatus, mediaSlice.commentaryDescriptor])
 
   const connectRoom = useCallback((next: string, name?: string) => { session.connectDanmaku(next, 'manual', name) }, [session])
   const disconnectRoom = useCallback(() => { session.disconnectDanmaku() }, [session])
@@ -492,7 +508,6 @@ export function SourceLoaderProvider({ children, onOpenSettings }: {
 
   const clearProblem = useCallback((role: SourceRole) => patch(role, { problem: null }), [patch])
 
-  const roomName = snapshot.danmaku.roomName ?? snapshot.danmaku.room
   const restorePrevious = useCallback(async (): Promise<boolean> => {
     if (restoringRef.current) return false
     const saved = { ...previous.current }
@@ -640,10 +655,12 @@ export function LoginOffer({ role }: { role: SourceRole }): React.ReactNode {
  * quick-fix buttons and the optional raw-error toggle aligned on a single horizontal row.
  */
 export function SourceIssue({ role, className }: { role: SourceRole; className?: string }): React.ReactNode {
-  const snapshot = useSessionSnapshot()
+  const state = useSessionSelector(
+    (s) => ({ status: s.media[role].status, error: s.media[role].error }),
+    (a, b) => a.status === b.status && a.error === b.error,
+  )
   const loader = useSourceLoader()
   const load = loader.state[role]
-  const state = snapshot.media[role]
   const mediaError = !load.problem && state.status === 'error' ? state.error ?? null : null
   const problem = load.problem
   if (!problem && !mediaError) return null

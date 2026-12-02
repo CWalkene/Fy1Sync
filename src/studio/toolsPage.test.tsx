@@ -17,6 +17,8 @@ const { exportPlaybackDiagnostics, playbackDiagnostics } = vi.hoisted(() => ({
 vi.mock('../app/SessionContext', () => ({
   useSession: () => ({ exportPlaybackDiagnostics }),
   useSessionSnapshot: () => ({ playbackDiagnostics }),
+  useSessionSelector: <T,>(selector: (snapshot: { playbackDiagnostics: typeof playbackDiagnostics }) => T) =>
+    selector({ playbackDiagnostics }),
 }))
 
 function tools(source: 'bundled' | 'external' | 'PATH' = 'bundled') {
@@ -142,6 +144,7 @@ describe('取流工具', () => {
       ? { ok: false, code: 'unavailable', message: '工具管理不可用' }
       : { ok: true, value: { schemaVersion: 1, attempts: [], Cookie: 'PRIVATE' } })
     const { create, revoke, click } = download()
+    const setTimeoutSpy = vi.spyOn(window, 'setTimeout')
     render(<Tools />)
     expect(await screen.findByText('工具管理不可用')).toBeInTheDocument()
     const button = screen.getByRole('button', { name: '导出诊断报告' })
@@ -159,6 +162,10 @@ describe('取流工具', () => {
       playback: { official: { sampleCount: 0, latest: null, lastStall: null } } })
     expect(JSON.stringify(report)).not.toContain('PRIVATE')
     expect(click.mock.instances[0]).toHaveProperty('download', 'Fy1Sync-diagnostics.json')
+    expect(revoke).not.toHaveBeenCalled()
+    const revokeTimer = setTimeoutSpy.mock.calls.find(([, delay]) => delay === 10_000)
+    expect(revokeTimer).toBeDefined()
+    ;(revokeTimer![0] as () => void)()
     expect(revoke).toHaveBeenCalledExactlyOnceWith('blob:feedback')
   })
 
@@ -250,6 +257,7 @@ describe('取流工具', () => {
     stub('bundled')
     const { create, revoke, click } = download()
     click.mockImplementationOnce(() => { throw new Error('download failed PRIVATE') })
+    const setTimeoutSpy = vi.spyOn(window, 'setTimeout')
     render(<Tools />)
     fireEvent.click(screen.getByRole('button', { name: '导出诊断报告' }))
     await screen.findByText('诊断报告导出失败，请重试')
@@ -257,6 +265,10 @@ describe('取流工具', () => {
     fireEvent.click(screen.getByRole('button', { name: '导出诊断报告' }))
     await screen.findByText('诊断报告已导出')
     expect(create).toHaveBeenCalledTimes(2)
+    expect(revoke).toHaveBeenCalledTimes(1)
+    const revokeTimer = setTimeoutSpy.mock.calls.find(([, delay]) => delay === 10_000)
+    expect(revokeTimer).toBeDefined()
+    ;(revokeTimer![0] as () => void)()
     expect(revoke).toHaveBeenCalledTimes(2)
     expect(screen.queryByText(/PRIVATE/)).toBeNull()
   })

@@ -81,7 +81,12 @@ export function RoiWindow({
     const host = hostRef?.current
     if (!host) return
     const measure = (): void => {
-      setBox(contentRect(videoWidth, videoHeight, host.clientWidth, host.clientHeight))
+      const next = contentRect(videoWidth, videoHeight, host.clientWidth, host.clientHeight)
+      setBox(prev =>
+        prev.x === next.x && prev.y === next.y && prev.width === next.width && prev.height === next.height
+          ? prev
+          : next,
+      )
     }
     measure()
     const observer = new ResizeObserver(measure)
@@ -216,6 +221,7 @@ export function RoiWindow({
           onPointerMove={continueDrag}
           onPointerUp={endDrag}
           onPointerCancel={endDrag}
+          onLostPointerCapture={endDrag}
         />
       ))}
       <span className="roi-size" data-size-pos={sizePlacement} data-size-align={sizeAlign}>

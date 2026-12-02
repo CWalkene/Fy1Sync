@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CastAnchorsInput, CastState, CastStreamFormat } from '../../electron/cast/castManager'
 import type { CastFirewallStatus } from '../../electron/cast/windowsFirewall'
 import { apiClient } from '../app/apiClient'
-import { useSession, useSessionSnapshot } from '../app/SessionContext'
+import { useSession, useSessionSelector } from '../app/SessionContext'
 import type { SourceRole } from '../core/types'
 import { displayError } from '../core/errorDetails'
 import { ErrorText, useErrorState } from '../ui/ErrorDetails'
@@ -57,9 +57,17 @@ function resolveSelectedInterface(previous: string, state: CastState | null): st
   return state.selectedInterface ?? state.interfaces[0]?.address ?? ''
 }
 
+const AUTO_SCAN_THROTTLE_MS = 4_000
+
 export function CastButton(): React.ReactNode {
   const session = useSession()
-  const { media } = useSessionSnapshot()
+  const loaded = useSessionSelector(
+    (s) => ({
+      official: s.media.official.status !== 'empty',
+      commentary: s.media.commentary.status !== 'empty',
+    }),
+    (a, b) => a.official === b.official && a.commentary === b.commentary,
+  )
   const menu = usePopover()
   const [cast, setCast] = useState<CastState | null>(null)
   const [selectedInterface, setSelectedInterface] = useState<string>('')
@@ -73,6 +81,9 @@ export function CastButton(): React.ReactNode {
   const [copiedLabel, setCopiedLabel] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [problem, setProblem, problemDetail] = useErrorState()
+  const mountedRef = useRef(true)
+  const scanRevisionRef = useRef(0)
+  const lastAutoScanAtRef = useRef(0)
   const localMuteAppliedRef = useRef(false)
   const selectedInterfaceRef = useRef('')
   const autoStopInFlightRef = useRef(false)
@@ -81,8 +92,16 @@ export function CastButton(): React.ReactNode {
 
   selectedInterfaceRef.current = selectedInterface
 
-  const officialLoaded = media.official.status !== 'empty'
-  const commentaryLoaded = media.commentary.status !== 'empty'
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      scanRevisionRef.current++
+    }
+  }, [])
+
+  const officialLoaded = loaded.official
+  const commentaryLoaded = loaded.commentary
   const anyLoaded = officialLoaded || commentaryLoaded
 
   const applyCastState = useCallback((value: unknown) => {
@@ -128,20 +147,26 @@ export function CastButton(): React.ReactNode {
   }, [applyCastState])
 
   // Decision 3 (Option B): refresh LAN interfaces, automatically scan LAN DLNA devices when
-  // opening the popover, and query read-only Windows firewall status (no UAC).
+  // opening the popover (throttled), and query read-only Windows firewall status (no UAC).
   useEffect(() => {
     if (!menu.open) return
     let cancelled = false
     setProblem(null)
     void apiClient.feature('getCastFirewallStatus', undefined).then(res => {
-      if (!cancelled && res.ok) setFirewall(res.value)
+      if (!cancelled && mountedRef.current && res.ok) setFirewall(res.value)
     }).catch(() => {})
     void apiClient.feature('getCastState', undefined).then(result => {
-      if (cancelled || !result?.ok) return
+      if (cancelled || !mountedRef.current || !result?.ok) return
       const next = applyCastState(result.value)
+      const now = Date.now()
+      if (now - lastAutoScanAtRef.current < AUTO_SCAN_THROTTLE_MS) return
+      lastAutoScanAtRef.current = now
+      const scanRevision = ++scanRevisionRef.current
       const iface = resolveSelectedInterface(selectedInterfaceRef.current, next)
       void apiClient.feature('scanCastDevices', iface ? { bindAddress: iface } : undefined).then(scanRes => {
-        if (!cancelled && scanRes?.ok) applyCastState(scanRes.value)
+        if (!cancelled && mountedRef.current && scanRevision === scanRevisionRef.current && scanRes?.ok) {
+          applyCastState(scanRes.value)
+        }
       }).catch(() => {})
     }).catch(() => {})
     return () => { cancelled = true }
@@ -256,6 +281,7 @@ export function CastButton(): React.ReactNode {
     try {
       if (deviceId && cast?.phase === 'active' && cast.endpoints) {
         const res = await apiClient.feature('pushCastDevice', { deviceId, format })
+        if (!mountedRef.current) return
         if (!res.ok) { setProblem(res); return }
         const next = applyCastState(res.value)
         if (next?.error) setProblem(displayError(next.error, next.error))
@@ -272,6 +298,7 @@ export function CastButton(): React.ReactNode {
         ...(deviceId ? { deviceId } : {}),
         ...(anchors ? { anchors } : {}),
       })
+      if (!mountedRef.current) return
       if (!res.ok) { setProblem(res); return }
       const next = applyCastState(res.value)
       if (next?.phase === 'active' || next?.phase === 'rebuilding') {
@@ -279,9 +306,9 @@ export function CastButton(): React.ReactNode {
       }
       if (next?.error) setProblem(displayError(next.error, next.error))
     } catch (caught) {
-      setProblem(displayError(caught, '局域网投屏操作失败'))
+      if (mountedRef.current) setProblem(displayError(caught, '局域网投屏操作失败'))
     } finally {
-      setBusy(false)
+      if (mountedRef.current) setBusy(false)
     }
   }
 
@@ -290,21 +317,25 @@ export function CastButton(): React.ReactNode {
     setProblem(null)
     try {
       const res = await apiClient.feature('stopCast', undefined)
+      if (!mountedRef.current) return
       if (!res.ok) { setProblem(res); return }
       applyCastState(res.value)
       restoreLocalMute()
     } catch (caught) {
-      setProblem(displayError(caught, '停止投屏失败'))
+      if (mountedRef.current) setProblem(displayError(caught, '停止投屏失败'))
     } finally {
-      setBusy(false)
+      if (mountedRef.current) setBusy(false)
     }
   }
 
   const triggerScan = async (ifaceOverride?: string) => {
+    const scanRevision = ++scanRevisionRef.current
+    lastAutoScanAtRef.current = Date.now()
     setProblem(null)
     let iface = ifaceOverride
     if (!iface) {
       const stateRes = await apiClient.feature('getCastState', undefined).catch(() => null)
+      if (!mountedRef.current || scanRevision !== scanRevisionRef.current) return
       if (stateRes?.ok) {
         const next = applyCastState(stateRes.value)
         iface = resolveSelectedInterface(selectedInterfaceRef.current, next) || undefined
@@ -314,10 +345,11 @@ export function CastButton(): React.ReactNode {
     }
     try {
       const res = await apiClient.feature('scanCastDevices', iface ? { bindAddress: iface } : undefined)
+      if (!mountedRef.current || scanRevision !== scanRevisionRef.current) return
       if (!res.ok) { setProblem(res); return }
       applyCastState(res.value)
     } catch (caught) {
-      setProblem(displayError(caught, '扫描局域网设备失败'))
+      if (mountedRef.current && scanRevision === scanRevisionRef.current) setProblem(displayError(caught, '扫描局域网设备失败'))
     }
   }
 
@@ -333,23 +365,25 @@ export function CastButton(): React.ReactNode {
     setProblem(null)
     try {
       const res = await apiClient.feature(action === 'allow' ? 'allowCastFirewall' : 'removeCastFirewall', undefined)
+      if (!mountedRef.current) return
       if (!res.ok) { setProblem(res); return }
       setFirewall(res.value)
     } catch (caught) {
-      setProblem(displayError(caught, '防火墙规则操作失败'))
+      if (mountedRef.current) setProblem(displayError(caught, '防火墙规则操作失败'))
     } finally {
-      setFirewallBusy(false)
+      if (mountedRef.current) setFirewallBusy(false)
     }
   }
 
   const copyText = async (label: string, text: string) => {
     try {
       await navigator.clipboard.writeText(text)
+      if (!mountedRef.current) return
       setCopiedLabel(label)
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
       copyTimerRef.current = setTimeout(() => setCopiedLabel(null), 1_800)
     } catch {
-      setProblem('无法写入剪贴板，请手动复制')
+      if (mountedRef.current) setProblem('无法写入剪贴板，请手动复制')
     }
   }
 

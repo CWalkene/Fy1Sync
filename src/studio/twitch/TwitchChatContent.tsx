@@ -1,13 +1,15 @@
 import { useState } from 'react'
 import { twitchEmoteUrl, type TwitchBadgeAsset, type TwitchChatEvent } from '../../core/twitchChat'
+import { SafeImage } from '../../ui/SafeImage'
 
 type AssetResolver = (officialUrl: string) => string | null
 
 function ChatAsset({ url, text }: { url: string | null; text: string }) {
   const [failed, setFailed] = useState(false)
+  const fallback = <>{text}</>
   return url && !failed
-    ? <img src={url} alt={text} title={text} width={20} height={20} onError={() => setFailed(true)} />
-    : <>{text}</>
+    ? <SafeImage src={url} allowAppProtocol alt={text} title={text} width={20} height={20} onError={() => setFailed(true)} fallback={fallback} />
+    : fallback
 }
 
 export function TwitchChatContent({ event, badgeAssets, resolveAsset }: {

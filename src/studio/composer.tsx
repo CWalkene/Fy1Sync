@@ -5,8 +5,8 @@
  * second box. Nothing here sends on its own: a reply or a filled favorite is a draft.
  */
 
-import { createContext, useCallback, useContext, useState } from 'react'
-import { useSession, useSessionSnapshot } from '../app/SessionContext'
+import { createContext, useCallback, useContext, useMemo, useState } from 'react'
+import { useSession, useSessionSelector } from '../app/SessionContext'
 import { buildReplyDraft } from '../core/messageComposition'
 import { useStudioComposer, type StudioComposer } from './useStudioComposer'
 
@@ -23,7 +23,10 @@ const ComposerContext = createContext<Composer | null>(null)
 
 export function ComposerProvider({ children }: { children: React.ReactNode }): React.ReactNode {
   const session = useSession()
-  const { danmaku } = useSessionSnapshot()
+  const danmaku = useSessionSelector(
+    (s) => ({ connected: s.danmaku.connected, room: s.danmaku.room }),
+    (a, b) => a.connected === b.connected && a.room === b.room,
+  )
   const composer = useStudioComposer({ connected: danmaku.connected, room: danmaku.room })
   const [focusRequest, setFocusRequest] = useState(0)
   const { draft, setDraft } = composer
@@ -37,7 +40,11 @@ export function ComposerProvider({ children }: { children: React.ReactNode }): R
     setDraft(text)
     setFocusRequest((count) => count + 1)
   }, [setDraft])
-  return <ComposerContext.Provider value={{ ...composer, reply, fill, focusRequest }}>{children}</ComposerContext.Provider>
+  const value = useMemo<Composer>(
+    () => ({ ...composer, reply, fill, focusRequest }),
+    [composer, reply, fill, focusRequest],
+  )
+  return <ComposerContext.Provider value={value}>{children}</ComposerContext.Provider>
 }
 
 export function useComposer(): Composer {

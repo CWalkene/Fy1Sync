@@ -13,7 +13,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { ErrorText } from '../ui/ErrorDetails'
 import { displayError, type DisplayError } from '../core/errorDetails'
 import { apiClient } from '../app/apiClient'
-import { useSession, useSessionSnapshot } from '../app/SessionContext'
+import { useSession, useSessionSelector } from '../app/SessionContext'
 import type { DanmakuMessage } from '../core/danmakuTimeline'
 import type { DouyuModerationOutcome, DouyuModerationPermission } from '../../server/douyu/moderation'
 import { useComposer } from './composer'
@@ -49,13 +49,13 @@ export function DanmakuActionsProvider({ children, onOpenRecords }: {
   onOpenRecords: (tab: RecordsTab, uid?: string) => void
 }): React.ReactNode {
   const session = useSession()
-  const { danmaku, danmakuPreferences } = useSessionSnapshot()
+  const room = useSessionSelector((s) => s.danmaku.room)
+  const showUserDetails = useSessionSelector((s) => s.danmakuPreferences.showUserDetails)
   const [details, setDetails] = useState<DanmakuMessage | null>(null)
   const [muting, setMuting] = useState<DanmakuMessage | null>(null)
   const [copying, setCopying] = useState(false)
   const copyPending = useRef<Promise<void> | null>(null)
   const mounted = useRef(false)
-  const room = danmaku.room
   const copyContext = useRef({ session, room })
   if (copyContext.current.session !== session || copyContext.current.room !== room) copyContext.current = { session, room }
   useEffect(() => {
@@ -101,10 +101,10 @@ export function DanmakuActionsProvider({ children, onOpenRecords }: {
 
   const value = useMemo<Actions>(() => ({
     favorite, copy, copying, block,
-    showDetails: danmakuPreferences.showUserDetails ? (message) => setDetails(message) : null,
+    showDetails: showUserDetails ? (message) => setDetails(message) : null,
     mute: (message) => setMuting(message),
     history: (uid) => onOpenRecords('history', uid),
-  }), [block, copy, copying, danmakuPreferences.showUserDetails, favorite, onOpenRecords])
+  }), [block, copy, copying, showUserDetails, favorite, onOpenRecords])
 
   return (
     <ActionsContext.Provider value={value}>

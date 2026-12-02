@@ -9,6 +9,7 @@ import { IMPORT_PLATFORMS, IMPORT_PLATFORM_NAMES, type BrowserImportAccount, typ
   type BrowserImportPreview, type BrowserImportProfile, type DouyuImportTarget } from '../../../electron/browserImportContracts'
 import type { DouyuAccountSummary } from '../../../server/douyu/types'
 import { ManualCookieImportDialog } from './ManualCookieImport'
+import { SafeImage, safeImageUrl } from '../../ui/SafeImage'
 import './browserImport.css'
 
 export function hasOfficialYoutubeLogin(status: LoginStatus | null | undefined): boolean {
@@ -58,8 +59,12 @@ export function ManualCookieImportButton({ platform, accountId, disabled = false
 export function AccountAvatar({ username, avatar }: { username: string; avatar?: string }): React.ReactNode {
   const [failed, setFailed] = useState(false)
   useEffect(() => setFailed(false), [avatar])
-  return <span className="browser-account-avatar" aria-hidden={!avatar || failed ? 'true' : undefined}>
-    {avatar && !failed ? <img src={avatar} alt={`${username}的头像`} onError={() => setFailed(true)} /> : username.trim().slice(0, 1) || '?'}
+  const safeAvatar = safeImageUrl(avatar, { allowDataImage: true })
+  const fallback = username.trim().slice(0, 1) || '?'
+  return <span className="browser-account-avatar" aria-hidden={!safeAvatar || failed ? 'true' : undefined}>
+    {safeAvatar && !failed
+      ? <SafeImage src={safeAvatar} allowDataImage alt={`${username}的头像`} onError={() => setFailed(true)} fallback={fallback} />
+      : fallback}
   </span>
 }
 

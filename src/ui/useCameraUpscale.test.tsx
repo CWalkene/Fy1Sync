@@ -7,7 +7,11 @@ import { CameraUpscaler, probeWebGpu, type UpscaleDiagnostics } from '../media/u
 import { useCameraUpscale } from './useCameraUpscale'
 
 const context = vi.hoisted(() => ({ session: null as unknown as Session, snapshot: null as unknown as SessionSnapshot }))
-vi.mock('../app/SessionContext', () => ({ useSession: () => context.session, useSessionSnapshot: () => context.snapshot }))
+vi.mock('../app/SessionContext', () => ({
+  useSession: () => context.session,
+  useSessionSnapshot: () => context.snapshot,
+  useSessionSelector: <T,>(selector: (state: SessionSnapshot) => T) => selector(context.snapshot),
+}))
 vi.mock('../media/upscale/renderer', () => ({ CameraUpscaler: { create: vi.fn() }, probeWebGpu: vi.fn() }))
 
 type CreateOptions = Parameters<typeof CameraUpscaler.create>[0]

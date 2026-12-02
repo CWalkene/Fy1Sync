@@ -152,7 +152,11 @@ function StreamStage({
   useEffect(() => {
     const host = hostRef.current
     if (!host) return
-    const measure = (): void => setHostSize({ width: host.clientWidth, height: host.clientHeight })
+    const measure = (): void => setHostSize(prev =>
+      prev.width === host.clientWidth && prev.height === host.clientHeight
+        ? prev
+        : { width: host.clientWidth, height: host.clientHeight },
+    )
     measure()
     if (typeof ResizeObserver === 'undefined') return
     const observer = new ResizeObserver(measure)

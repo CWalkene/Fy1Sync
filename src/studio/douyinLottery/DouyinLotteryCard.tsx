@@ -1,6 +1,6 @@
-import { useRef, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Switch } from '../kit'
-import type { DouyinLotteryActivity, DouyinLotteryTarget } from '../../core/douyinLottery'
+import { douyinLotteryRemaining, type DouyinLotteryActivity, type DouyinLotteryTarget } from '../../core/douyinLottery'
 import type { DouyinLotteryActions, DouyinLotteryView } from './useDouyinLottery'
 import './douyinLottery.css'
 
@@ -12,20 +12,32 @@ const statuses = {
 } as const
 
 export function DouyinLotteryCard({ view }: { view: DouyinLotteryView }): ReactNode {
-  const { activity, remaining, phase } = view
+  const { activity, phase, timing } = view
+  const [clock, setClock] = useState(() => performance.now())
+  useEffect(() => {
+    if (!activity || !timing) return
+    setClock(performance.now())
+    const timer = setInterval(() => setClock(performance.now()), 250)
+    return () => clearInterval(timer)
+  }, [activity, timing])
+  const remaining = activity && timing
+    ? douyinLotteryRemaining(activity, timing.elapsedMs + Math.max(0, clock - timing.monotonicAt))
+    : view.remaining
+  const active = activity && remaining > 0 ? activity : null
+  const displayPhase = active ? 'active' : phase === 'active' ? 'empty' : phase
   return <section className="douyin-lottery" aria-label="抖音普通福袋">
     <header>
       <strong>抖音普通福袋</strong>
-      {activity && <span className="num" aria-label="普通福袋开奖倒计时">
+      {active && <span className="num" aria-label="普通福袋开奖倒计时">
         {Math.floor(remaining / 60).toString().padStart(2, '0')}:{(remaining % 60).toString().padStart(2, '0')}
       </span>}
     </header>
-    {activity && view.roomId ? <>
-      <LotteryDetails activity={activity} />
-      {view.openOfficial && <OpenOfficial key={`${view.connectionKey}:${view.room}:${view.roomId}:${activity.id}`}
-        action={view.openOfficial} input={{ room: view.room, roomId: view.roomId, activityId: activity.id }} />}
-    </> : <p className="muted">{statuses[phase === 'active' ? 'unavailable' : phase]}</p>}
-    {(activity?.commentCommand || view.foldComments) && <Switch label="折叠福袋同文"
+    {active && view.roomId ? <>
+      <LotteryDetails activity={active} />
+      {view.openOfficial && <OpenOfficial key={`${view.connectionKey}:${view.room}:${view.roomId}:${active.id}`}
+        action={view.openOfficial} input={{ room: view.room, roomId: view.roomId, activityId: active.id }} />}
+    </> : <p className="muted">{statuses[displayPhase === 'active' ? 'unavailable' : displayPhase]}</p>}
+    {(active?.commentCommand || view.foldComments) && <Switch label="折叠福袋同文"
       detail="同文可能含正常聊天，可随时展开"
       checked={view.foldComments} onChange={view.setFoldComments} />}
     {view.canRemind && <Switch label="普通福袋提醒"

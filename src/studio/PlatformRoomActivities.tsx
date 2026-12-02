@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { apiClient } from '../app/apiClient'
-import { useSession, useSessionSnapshot } from '../app/SessionContext'
+import { useSession, useSessionSelector } from '../app/SessionContext'
 import { SOURCE_ROLES } from '../core/types'
 import { matchBilibiliLotteryMessage, type BilibiliLotterySnapshot } from '../core/bilibiliLottery'
 import { HuyaOnTvReminders } from '../core/huyaOnTv'
@@ -11,17 +11,42 @@ import { HuyaOnTvCard } from './HuyaOnTvCard'
 
 export function usePlatformRoomActivities() {
   const session = useSession()
-  const snapshot = useSessionSnapshot()
-  const { room, connected, connectionRevision, huyaOnTv } = snapshot.danmaku
+  const danmaku = useSessionSelector(
+    (s) => ({
+      room: s.danmaku.room,
+      connected: s.danmaku.connected,
+      connectionRevision: s.danmaku.connectionRevision,
+      huyaOnTv: s.danmaku.huyaOnTv,
+    }),
+    (a, b) =>
+      a.room === b.room
+      && a.connected === b.connected
+      && a.connectionRevision === b.connectionRevision
+      && a.huyaOnTv === b.huyaOnTv,
+  )
+  const mediaSlice = useSessionSelector(
+    (s) => ({
+      officialStatus: s.media.official.status,
+      officialDescriptor: s.media.official.descriptor,
+      commentaryStatus: s.media.commentary.status,
+      commentaryDescriptor: s.media.commentary.descriptor,
+    }),
+    (a, b) =>
+      a.officialStatus === b.officialStatus
+      && a.officialDescriptor === b.officialDescriptor
+      && a.commentaryStatus === b.commentaryStatus
+      && a.commentaryDescriptor === b.commentaryDescriptor,
+  )
+  const { room, connected, connectionRevision, huyaOnTv } = danmaku
   const [huyaReminders, setHuyaReminders] = useState(false)
   const [huyaReminderGuard] = useState(() => new HuyaOnTvReminders())
   const biliSnapshots = useRef(new Map<string, BilibiliLotterySnapshot>())
-  const sources = SOURCE_ROLES.flatMap(slot => {
-    const media = snapshot.media[slot]
-    const descriptor = media.descriptor
-    return descriptor?.platform === 'bilibili' && descriptor.sourceRoom && media.status === 'ready'
+  const sources = useMemo(() => SOURCE_ROLES.flatMap(slot => {
+    const status = slot === 'official' ? mediaSlice.officialStatus : mediaSlice.commentaryStatus
+    const descriptor = slot === 'official' ? mediaSlice.officialDescriptor : mediaSlice.commentaryDescriptor
+    return descriptor?.platform === 'bilibili' && descriptor.sourceRoom && status === 'ready'
       ? [{ slot, input: descriptor.sourceRoom, platform: 'bilibili', active: true, reconnectKey: String(session.sourceRevision(slot)) }] : []
-  })
+  }), [mediaSlice, session])
   const sourceKey = sources.map(source => `${source.slot}:${source.input}:${source.reconnectKey}`).join('|')
   const recordSnapshot = useCallback((value: BilibiliLotterySnapshot) => {
     if (!value?.room) return
@@ -39,6 +64,8 @@ export function usePlatformRoomActivities() {
     },
     notify,
   })
+  const douyinRef = useRef(douyin)
+  douyinRef.current = douyin
   useLayoutEffect(() => { biliSnapshots.current.clear() }, [sourceKey])
   useLayoutEffect(() => {
     if (!connected && room?.startsWith('bilibili:')) biliSnapshots.current.delete(room.slice(9))
@@ -48,8 +75,9 @@ export function usePlatformRoomActivities() {
   }), [])
   useLayoutEffect(() => {
     session.setPlatformActivityMatcher(message => {
-      if (message.platform === 'douyin' && douyin?.foldComments) {
-        const clue = douyin.matchComment(message)
+      const currentDouyin = douyinRef.current
+      if (message.platform === 'douyin' && currentDouyin?.foldComments) {
+        const clue = currentDouyin.matchComment(message)
         return clue ? `${clue.room}:${clue.roomId}:${clue.activityId}` : null
       }
       if (message.platform === 'bilibili') {
@@ -60,7 +88,7 @@ export function usePlatformRoomActivities() {
       return null
     })
     return () => session.setPlatformActivityMatcher(null)
-  }, [session, douyin])
+  }, [session])
   useEffect(() => {
     if (connected && huyaReminderGuard.shouldRemind(huyaOnTv ?? null, huyaReminders, Date.now())) {
       notify(`虎牙上电视：${huyaOnTv?.activity?.prize || '活动已开始'}`)

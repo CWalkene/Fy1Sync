@@ -59,7 +59,7 @@ function seekNotice(result: PlaybackSeekResult, delta: number | null): string | 
 }
 
 const isField = (target: EventTarget | null): boolean =>
-  target instanceof Element && target.closest('input, select, textarea, [contenteditable="true"]') !== null
+  target instanceof Element && target.closest('input, select, textarea, [contenteditable]:not([contenteditable="false"])') !== null
 
 type Gesture = { mode: 'move' | 'resize'; pointerId: number; x: number; y: number; start: Rect }
 
@@ -76,11 +76,14 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
   onPip: (state: PipState) => void
 }): React.ReactNode {
   const { id } = view
+  const sectionRef = useRef<HTMLElement | null>(null)
   const mount = useRef<HTMLDivElement | null>(null)
   const gesture = useRef<Gesture | null>(null)
   const latest = useRef<Rect | null>(null)
+  const gestureRaf = useRef<number | null>(null)
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [draft, setDraft] = useState<Rect | null>(null)
+  const [moving, setMoving] = useState(false)
   const [muted, setMuted] = useState(true)
   const [volume, setVolume] = useState(1)
   const [nativePip, setNativePip] = useState(false)
@@ -167,7 +170,10 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
     // The view object changes with every buffer report; only these fields mean a new source.
   }, [id, registry, view.phase, stream?.url, stream?.kind, stream?.quality])
 
-  useEffect(() => () => { if (noticeTimer.current) clearTimeout(noticeTimer.current) }, [])
+  useEffect(() => () => {
+    if (noticeTimer.current) clearTimeout(noticeTimer.current)
+    if (gestureRaf.current !== null) cancelAnimationFrame(gestureRaf.current)
+  }, [])
 
   const commercialBreak = view.buffer?.commercialBreak
   const bufferSeconds = view.buffer?.seconds
@@ -287,6 +293,7 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
     event.currentTarget.setPointerCapture?.(event.pointerId)
     gesture.current = { mode, pointerId: event.pointerId, x: event.clientX, y: event.clientY, start: placement.rect }
     latest.current = null
+    if (mode === 'move') setMoving(true)
   }
   const move = (event: React.PointerEvent<HTMLElement>): void => {
     const active = gesture.current
@@ -297,21 +304,45 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
       ? movedRect(active.start, dx, dy, placement.bounds, placement.insets)
       : resizedRect(active.start, dx, dy, placement.bounds, placement.insets)
     latest.current = next
-    setDraft(next)
+    if (active.mode === 'move') {
+      if (gestureRaf.current === null) {
+        gestureRaf.current = requestAnimationFrame(() => {
+          gestureRaf.current = null
+          const current = latest.current
+          const currentGesture = gesture.current
+          if (!current || !currentGesture || currentGesture.mode !== 'move' || !sectionRef.current) return
+          sectionRef.current.style.transform = `translate3d(${current.x - currentGesture.start.x}px, ${current.y - currentGesture.start.y}px, 0)`
+        })
+      }
+      return
+    }
+    if (gestureRaf.current === null) {
+      gestureRaf.current = requestAnimationFrame(() => {
+        gestureRaf.current = null
+        if (latest.current) setDraft(latest.current)
+      })
+    }
   }
   const end = (event: React.PointerEvent<HTMLElement>): void => {
     const active = gesture.current
     if (!active || active.pointerId !== event.pointerId) return
     gesture.current = null
+    if (gestureRaf.current !== null) {
+      cancelAnimationFrame(gestureRaf.current)
+      gestureRaf.current = null
+    }
+    if (sectionRef.current) sectionRef.current.style.transform = ''
     event.currentTarget.releasePointerCapture?.(event.pointerId)
     const value = latest.current
     latest.current = null
     if (value) onRect(id, value)
+    setMoving(false)
     setDraft(null)
   }
-  const gestureHandlers = { onPointerMove: move, onPointerUp: end, onPointerCancel: end }
+  const gestureHandlers = { onPointerMove: move, onPointerUp: end, onPointerCancel: end, onLostPointerCapture: end }
 
   const shown = placement ? draft ?? placement.rect : null
+  const isDragging = Boolean(placement && (moving || draft))
   const title = streamTitle(view)
   const status = statusOf(view, playbackFailed, commercialActive)
   const qualities = stream?.qualities ?? []
@@ -324,13 +355,14 @@ export function StreamWindow({ view, placement, selected, pip, registry, onSelec
 
   return (
     <section
-      className={`xs-window ${selected ? 'is-selected' : ''} ${placement && draft ? 'is-moving' : ''}`.trim()}
+      ref={sectionRef}
+      className={`xs-window ${selected ? 'is-selected' : ''} ${isDragging ? 'is-moving' : ''}`.trim()}
       style={placement && shown ? { left: shown.x, top: shown.y, width: shown.w, height: shown.h, zIndex: placement.z } : undefined}
       tabIndex={0}
       role="group"
       aria-label={`${title.platform ? `${title.platform} ` : ''}${title.room}`}
       data-stream-id={id}
-      data-window-dragging={placement && draft ? 'true' : undefined}
+      data-window-dragging={isDragging ? 'true' : undefined}
       onPointerDownCapture={() => onSelect(id)}
       onFocus={() => onSelect(id)}
       onKeyDown={(event) => {

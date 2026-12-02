@@ -7,10 +7,10 @@ import { displayError } from '../core/errorDetails'
  * Frame matching regions are configured in place while both streams stay loaded.
  */
 
-import { useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import { apiClient } from '../app/apiClient'
 import { createFeedbackReport } from '../app/diagnosticReport'
-import { useSession, useSessionSnapshot } from '../app/SessionContext'
+import { useSession, useSessionSelector } from '../app/SessionContext'
 import type { DecoderPreferenceState, DecoderPreferenceUpdate } from '../../electron/decoderPreferences'
 import { isWindows } from '../app/platform'
 import type { NetworkPreferencePatch, NetworkPreferenceState } from '../../electron/networkPreferences'
@@ -31,8 +31,8 @@ import { remember, useRemembered } from '../app/remembered'
 import { FrameHashSettings } from './FrameHashSettings'
 import { isReadOnlyDanmakuRoom } from '../../server/danmaku/types'
 import { PlatformAccount } from './login/PlatformAccount'
-import { refreshLoginStatus } from './login/status'
 import { AccountAvatar, BrowserImportButton, BrowserLoginImportProvider, ManualCookieImportButton } from './login/BrowserLoginImport'
+import { OAuthPlatformAccount } from './settings/OAuthPlatformAccount'
 import { ReadError } from './ReadError'
 import { InlineConfirm } from './InlineConfirm'
 import { ShortcutSettings } from './ShortcutSettings'
@@ -51,7 +51,7 @@ const SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: 'frame-matching', label: '画面匹配' },
 ]
 
-export function SettingsSheet({ target, room, onClose, onWatch, onFill }: {
+export const SettingsSheet = memo(function SettingsSheet({ target, room, onClose, onWatch, onFill }: {
   target: SettingsTarget
   /** The connected danmaku room; 房间数据 and 弹幕记录 are about it. */
   room: string | null
@@ -60,15 +60,19 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill }: {
   onFill: (text: string) => void
 }): React.ReactNode {
   const [section, setSection] = useState<SettingsSection>(target.section)
+  const sectionRef = useRef<SettingsSection>(section)
+  sectionRef.current = section
   const networkDraft = useRef<NetworkDraftStatus | null>(null)
   const [leave, setLeave] = useState<(() => void) | null>(null)
-  const requestLeave = (action: () => void): void => {
+  const requestLeave = useCallback((action: () => void): void => {
     if (networkDraft.current?.dirty || networkDraft.current?.pending) setLeave(() => action)
     else { setLeave(null); action() }
-  }
-  const close = (): void => requestLeave(onClose)
+  }, [])
+  const close = useCallback((): void => requestLeave(onClose), [onClose, requestLeave])
   const huya = isReadOnlyDanmakuRoom(room)
-  useEffect(() => { if (target.section !== section) requestLeave(() => setSection(target.section)) }, [target])
+  useEffect(() => {
+    if (target.section !== sectionRef.current) requestLeave(() => setSection(target.section))
+  }, [requestLeave, target])
   useEffect(() => { remember('settings:section', section) }, [section])
   return (
     <Sheet title="设置" onClose={close} wide>
@@ -100,7 +104,7 @@ export function SettingsSheet({ target, room, onClose, onWatch, onFill }: {
       </SettingsCloseGuard>
     </Sheet>
   )
-}
+})
 
 function SettingsCloseGuard({ onClose, children }: { onClose: () => void; children: React.ReactNode }): React.ReactNode {
   const root = useRef<HTMLDivElement | null>(null)
@@ -203,102 +207,21 @@ function useMounted(): React.RefObject<boolean> {
 
 function YouTubeAccount(): React.ReactNode {
   const session = useSession()
-  const { settings } = useSessionSnapshot()
-  const mounted = useMounted()
-  // Shown from the last read at once; the read on open only brings it up to date.
-  const [status, setStatus] = useRemembered<LoginStatus | null>('login-status', null)
-  const [checking, setChecking] = useState(() => status === null)
-  const [loadError, setLoadError, loadErrorDetail] = useErrorState()
-  const readRevision = useRef(0)
-  const pending = useRef(false)
-  const previousStatus = useRef(status)
-  const [busy, setBusy] = useState(false)
-  const [message, setMessage] = useState('')
-  const [error, setError, errorDetail] = useErrorState()
-  const refresh = async (): Promise<void> => {
-    const started = ++readRevision.current
-    if (mounted.current) { setChecking(true); setLoadError('') }
-    let failed = false
-    const next = await refreshLoginStatus((message, detail) => {
-      failed = true
-      if (mounted.current && started === readRevision.current) setLoadError({ message, detail })
-    })
-    if (!mounted.current || started !== readRevision.current) return
-    if (next?.youtube) { setStatus(next); setLoadError('') }
-    else if (!failed) setLoadError('账号状态读取失败，请重试')
-    setChecking(false)
-  }
-  useEffect(() => {
-    if (status !== previousStatus.current) {
-      previousStatus.current = status
-      if (status?.youtube) { setLoadError(''); setChecking(false) }
-    }
-  }, [status, setLoadError])
-  useEffect(() => {
-    void refresh()
-    let refreshQueued = false
-    const scheduleRefresh = (): void => {
-      if (pending.current || refreshQueued) return
-      refreshQueued = true
-      queueMicrotask(() => {
-        refreshQueued = false
-        if (!mounted.current || pending.current) return
-        setError('')
-        setMessage('')
-        void refresh()
-      })
-    }
-    return subscribeLoginStateChanged(({ platforms }) => {
-      if (!platforms || platforms.includes('youtube')) scheduleRefresh()
-    })
-  }, [])
-
-  const act = async (logout: boolean): Promise<void> => {
-    if (pending.current || busy) return
-    pending.current = true
-    setBusy(true)
-    setError('')
-    setMessage(logout ? '' : '请在弹出的浏览器窗口中登录，完成后关闭该窗口')
-    try {
-      const result = logout ? await apiClient.logout('youtube') : await apiClient.login('youtube')
-      if (mounted.current) {
-        if (result.ok || result.code === 'login-cancelled') setMessage(result.ok ? (logout ? '已退出' : '已登录，重新载入画面后生效') : '已取消登录')
-        else { setMessage(''); setError(result) }
-      }
-      await refresh()
-    } catch (error) {
-      if (mounted.current) { setMessage(''); setError(displayError(error, '账号操作失败，请重试')) }
-    } finally { pending.current = false; if (mounted.current) setBusy(false) }
-  }
-  const youtube = status?.youtube
-
+  const youtubeDefaultQuality = useSessionSelector((s) => s.settings.youtubeDefaultQuality)
   return (
-    <Group title="YouTube">
-      <div className="row-split account-row-split">
-        <span className="account-identity">
-          {youtube?.nickname && <><AccountAvatar username={youtube.nickname} avatar={youtube.avatar} /><b>{youtube.nickname}</b></>}
-          {loadError ? '登录状态读取失败' : status === null ? '正在检查登录状态' : youtube?.loggedIn ? '已登录' : '未登录'}
-          {youtube?.loggedIn && youtube.expiresAt ? <span className="muted">，{new Date(youtube.expiresAt * 1000).toLocaleDateString('zh-CN')} 到期</span> : null}
-        </span>
-        <span className="row-end account-row-actions">
-          <ManualCookieImportButton platform="youtube" disabled={busy} />
-          <BrowserImportButton platform="youtube" disabled={busy} />
-          {youtube?.cookieCount ? <InlineConfirm label="退出" confirmLabel="确认退出" disabled={busy} danger={false} onConfirm={() => act(true)} /> : null}
-          <button type="button" className="btn-solid small" disabled={busy || checking || status === null} onClick={() => void act(false)}>{youtube?.loggedIn ? '重新登录' : '登录'}</button>
-        </span>
-      </div>
-      <p className="muted">观看会员直播或提示需要验证时，请登录 YouTube（支持系统 Chrome、Edge 或 Firefox 独立窗口）</p>
-      {message && <p className="muted" role="status">{message}</p>}
-      {loadError && <ReadError error={loadError} detail={loadErrorDetail} onRetry={() => void refresh()} />}
-      {error && <p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>}
+    <OAuthPlatformAccount
+      platform="youtube"
+      title="YouTube"
+      description="观看会员直播或提示需要验证时，请登录 YouTube（支持系统 Chrome、Edge 或 Firefox 独立窗口）"
+    >
       <div className="field-stack">
         <span className="field-label">默认清晰度</span>
         <Segmented
           label="YouTube 默认清晰度"
-          value={settings.youtubeDefaultQuality}
-          onChange={(youtubeDefaultQuality) => session.updateSettings({
-            youtubeDefaultQuality,
-            preferAdaptive: youtubeDefaultQuality !== '1080p',
+          value={youtubeDefaultQuality}
+          onChange={(quality) => session.updateSettings({
+            youtubeDefaultQuality: quality,
+            preferAdaptive: quality !== '1080p',
           })}
           options={[
             { value: '1080p', label: '1080p' },
@@ -308,98 +231,17 @@ function YouTubeAccount(): React.ReactNode {
         />
         <p className="muted">默认优先 1440p，兼顾画质与流畅度；无对应档位时自动向下匹配，网络较慢可选 1080p</p>
       </div>
-    </Group>
+    </OAuthPlatformAccount>
   )
 }
 
 function TwitchAccount(): React.ReactNode {
-  const mounted = useMounted()
-  const [status, setStatus] = useRemembered<LoginStatus | null>('login-status', null)
-  const [checking, setChecking] = useState(() => status === null)
-  const [loadError, setLoadError, loadErrorDetail] = useErrorState()
-  const readRevision = useRef(0)
-  const pending = useRef(false)
-  const previousStatus = useRef(status)
-  const [busy, setBusy] = useState(false)
-  const [message, setMessage] = useState('')
-  const [error, setError, errorDetail] = useErrorState()
-  const refresh = async (): Promise<void> => {
-    const started = ++readRevision.current
-    if (mounted.current) { setChecking(true); setLoadError('') }
-    let failed = false
-    const next = await refreshLoginStatus((message, detail) => {
-      failed = true
-      if (mounted.current && started === readRevision.current) setLoadError({ message, detail })
-    })
-    if (!mounted.current || started !== readRevision.current) return
-    if (next?.twitch) { setStatus(next); setLoadError('') }
-    else if (!failed) setLoadError('账号状态读取失败，请重试')
-    setChecking(false)
-  }
-  useEffect(() => {
-    if (status !== previousStatus.current) {
-      previousStatus.current = status
-      if (status?.twitch) { setLoadError(''); setChecking(false) }
-    }
-  }, [status, setLoadError])
-  useEffect(() => {
-    void refresh()
-    let refreshQueued = false
-    const scheduleRefresh = (): void => {
-      if (pending.current || refreshQueued) return
-      refreshQueued = true
-      queueMicrotask(() => {
-        refreshQueued = false
-        if (!mounted.current || pending.current) return
-        setError('')
-        setMessage('')
-        void refresh()
-      })
-    }
-    return subscribeLoginStateChanged(({ platforms }) => {
-      if (!platforms || platforms.includes('twitch')) scheduleRefresh()
-    })
-  }, [])
-
-  const act = async (logout: boolean): Promise<void> => {
-    if (pending.current || busy) return
-    pending.current = true
-    setBusy(true)
-    setError('')
-    setMessage(logout ? '' : '请在弹出的浏览器窗口中登录，完成后关闭该窗口')
-    try {
-      const result = logout ? await apiClient.logout('twitch') : await apiClient.login('twitch')
-      if (mounted.current) {
-        if (result.ok || result.code === 'login-cancelled') setMessage(result.ok ? (logout ? '已退出' : '已登录，重新载入画面后生效') : '已取消登录')
-        else { setMessage(''); setError(result) }
-      }
-      await refresh()
-    } catch (error) {
-      if (mounted.current) { setMessage(''); setError(displayError(error, '账号操作失败，请重试')) }
-    } finally { pending.current = false; if (mounted.current) setBusy(false) }
-  }
-  const twitch = status?.twitch
-
   return (
-    <Group title="Twitch">
-      <div className="row-split account-row-split">
-        <span className="account-identity">
-          {twitch?.nickname && <><AccountAvatar username={twitch.nickname} avatar={twitch.avatar} /><b>{twitch.nickname}</b></>}
-          {loadError ? '登录状态读取失败' : status === null ? '正在检查登录状态' : twitch?.loggedIn ? '已登录' : '未登录'}
-          {twitch?.expiresAt ? <span className="muted">，{new Date(twitch.expiresAt * 1000).toLocaleDateString('zh-CN')} 到期</span> : null}
-        </span>
-        <span className="row-end account-row-actions">
-          <ManualCookieImportButton platform="twitch" disabled={busy} />
-          <BrowserImportButton platform="twitch" disabled={busy} />
-          {twitch?.cookieCount ? <InlineConfirm label="退出" confirmLabel="确认退出" disabled={busy} danger={false} onConfirm={() => act(true)} /> : null}
-          <button type="button" className="btn-solid small" disabled={busy || checking || status === null} onClick={() => void act(false)}>{twitch?.loggedIn ? '重新登录' : '登录'}</button>
-        </span>
-      </div>
-      <p className="muted">获取 1440P 及以上画质直播流时，请登录或从浏览器导入 Twitch 账号（支持 Chrome、Edge、Firefox）</p>
-      {message && <p className="muted" role="status">{message}</p>}
-      {loadError && <ReadError error={loadError} detail={loadErrorDetail} onRetry={() => void refresh()} />}
-      {error && <p className="form-error" role="alert"><ErrorText error={errorDetail ?? error} message={error} /></p>}
-    </Group>
+    <OAuthPlatformAccount
+      platform="twitch"
+      title="Twitch"
+      description="获取 1440P 及以上画质直播流时，请登录或从浏览器导入 Twitch 账号（支持 Chrome、Edge、Firefox）"
+    />
   )
 }
 
@@ -473,7 +315,11 @@ function DouyinAccount(): React.ReactNode {
       if (!mounted.current) return
       if (!result.ok) { setMessage(''); if (result.code !== 'login-cancelled') setError(result); return }
       if (logout) setOnline({ loggedIn: false, canSend: false, loginState: 'signed-out', message: '已退出抖音' })
-      if (logout && status) setStatus({ ...status, douyin: { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false } })
+      if (logout) {
+        setStatus((prev) => prev
+          ? { ...prev, douyin: { loggedIn: false, cookieCount: 0, authKeysPresent: [], expiresAt: null, hasSessionCookies: false } }
+          : prev)
+      }
       const signing=result.value as {signingReady?:boolean;signingProblem?:string}
       setMessage(logout ? '已退出抖音' : signing.signingReady===false
         ? '已登录，但暂时不能发送弹幕，请重新登录' : '已登录，正在检查能否发送弹幕')
@@ -513,7 +359,7 @@ function DouyinAccount(): React.ReactNode {
 
 function AlignPrefs(): React.ReactNode {
   const session = useSession()
-  const { settings } = useSessionSnapshot()
+  const settings = useSessionSelector((s) => s.settings)
   return (
     <Group title="对齐">
       <div className="field-stack">
@@ -857,31 +703,47 @@ function Decoding(): React.ReactNode {
   const [pending, setPending] = useState(() => state === null)
   const [error, setError, errorDetail] = useErrorState()
   const [loadError, setLoadError, loadErrorDetail] = useErrorState()
+  const readRevision = useRef(0)
+  const savingRef = useRef(false)
   const refresh = async (): Promise<void> => {
+    const version = ++readRevision.current
     setPending(true)
     setLoadError('')
     try {
       const result = await apiClient.getDecoderPreferences()
-      if (!mounted.current) return
+      if (!mounted.current || version !== readRevision.current) return
       if (result.ok) setState(result.value)
       else setLoadError(result)
     } catch (caught) {
-      if (mounted.current) setLoadError(displayError(caught, '解码设置读取失败，请重试'))
-    } finally { if (mounted.current) setPending(false) }
+      if (mounted.current && version === readRevision.current) setLoadError(displayError(caught, '解码设置读取失败，请重试'))
+    } finally {
+      if (mounted.current && version === readRevision.current && !savingRef.current) setPending(false)
+    }
   }
-  useEffect(() => { void refresh() }, [])
+  useEffect(() => {
+    void refresh()
+    return () => { readRevision.current++ }
+  }, [])
   const save = async (update: DecoderPreferenceUpdate): Promise<void> => {
-    if (pending || !state) return
+    if (savingRef.current || pending || !state) return
+    savingRef.current = true
     setPending(true)
     setError('')
     try {
       const result = await apiClient.setDecoderPreferences(update)
-      if (result.ok) remember('decoder', result.value)
+      if (result.ok) {
+        readRevision.current++
+        remember('decoder', result.value)
+      }
       if (!mounted.current) return
-      if (!result.ok) setError(result)
+      if (result.ok) setState(result.value)
+      else setError(result)
     } catch (caught) {
       if (mounted.current) setError(displayError(caught, '解码设置保存失败，请重试'))
-    } finally { if (mounted.current) setPending(false) }
+    } finally {
+      savingRef.current = false
+      if (mounted.current) setPending(false)
+    }
   }
   return (
     <Group title="解码">
@@ -931,13 +793,15 @@ function formatToolSpeed(bytesPerSecond: number): string {
 
 export function Tools(): React.ReactNode {
   const session = useSession()
-  const { playbackDiagnostics } = useSessionSnapshot()
+  const playbackDiagnostics = useSessionSelector((s) => s.playbackDiagnostics)
   const mounted = useMounted()
   const [status, setStatus] = useRemembered<ToolsStatus | null>('tools-status', null)
   const [action, setAction] = useState<'update' | 'restore' | null>(null)
   const [cancelling, setCancelling] = useState(false)
   const [error, setError, errorDetail] = useErrorState()
   const [loadError, setLoadError, loadErrorDetail] = useErrorState()
+  const readRevision = useRef(0)
+  const actPending = useRef(false)
   const exportPending = useRef(false)
   const [exporting, setExporting] = useState(false)
   const [exportMessage, setExportMessage] = useState('')
@@ -945,17 +809,21 @@ export function Tools(): React.ReactNode {
   const updating = action === 'update' || (!!status && ['checking', 'downloading', 'verifying'].includes(status.update.phase))
   const running = action !== null || updating
   const refresh = async (): Promise<void> => {
+    const version = ++readRevision.current
     setLoadError('')
     try {
       const result = await apiClient.getToolsStatus()
-      if (!mounted.current) return
+      if (!mounted.current || version !== readRevision.current) return
       if (result.ok && Array.isArray(result.value?.tools) && result.value.update) setStatus(result.value)
       else setLoadError(result.ok ? '取流工具状态读取失败，请重试' : result)
     } catch (caught) {
-      if (mounted.current) setLoadError(displayError(caught, '取流工具状态读取失败，请重试'))
+      if (mounted.current && version === readRevision.current) setLoadError(displayError(caught, '取流工具状态读取失败，请重试'))
     }
   }
-  useEffect(() => { void refresh() }, [])
+  useEffect(() => {
+    void refresh()
+    return () => { readRevision.current++ }
+  }, [])
   useEffect(() => {
     if (!updating) return
     const timer = setInterval(() => {
@@ -964,15 +832,25 @@ export function Tools(): React.ReactNode {
     return () => clearInterval(timer)
   }, [updating, mounted])
   const act = async (target?: 'previous' | 'bundled'): Promise<void> => {
-    if (running) return
+    if (actPending.current || running) return
+    actPending.current = true
     setAction(target ? 'restore' : 'update')
     setError('')
     try {
       const result = target ? await apiClient.restoreYtdlp(target) : await apiClient.updateYtdlp()
       if (!mounted.current) return
-      if (result.ok) setStatus(result.value)
-      else setError(result)
-    } finally { if (mounted.current) setAction(null) }
+      if (result.ok) {
+        readRevision.current++
+        setStatus(result.value)
+      } else {
+        setError(result)
+      }
+    } catch (caught) {
+      if (mounted.current) setError(displayError(caught, target ? '恢复 yt-dlp 失败，请重试' : '更新 yt-dlp 失败，请重试'))
+    } finally {
+      actPending.current = false
+      if (mounted.current) setAction(null)
+    }
   }
   const cancel = async (): Promise<void> => {
     if (!updating || cancelling) return
@@ -981,8 +859,12 @@ export function Tools(): React.ReactNode {
     try {
       const result = await apiClient.cancelYtdlpUpdate()
       if (!mounted.current) return
-      if (result.ok) setStatus(result.value)
-      else setError(result)
+      if (result.ok) {
+        readRevision.current++
+        setStatus(result.value)
+      } else {
+        setError(result)
+      }
     } catch (caught) {
       if (mounted.current) setError(displayError(caught, '取消更新失败，请重试'))
     } finally { if (mounted.current) setCancelling(false) }
@@ -1004,6 +886,7 @@ export function Tools(): React.ReactNode {
     setExportMessage('')
     setExportError('')
     let url: string | undefined
+    let scheduledRevoke = false
     try {
       const result = await apiClient.getAcquisitionDiagnostics()
       if (!mounted.current) return
@@ -1015,11 +898,14 @@ export function Tools(): React.ReactNode {
       link.href = url
       link.download = 'Fy1Sync-diagnostics.json'
       link.click()
+      const objectUrl = url
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000)
+      scheduledRevoke = true
       setExportMessage('诊断报告已导出')
-    } catch (error) {
-      if (mounted.current) setExportError(displayError(error, '诊断报告导出失败，请重试'))
+    } catch (caught) {
+      if (mounted.current) setExportError(displayError(caught, '诊断报告导出失败，请重试'))
     } finally {
-      if (url) URL.revokeObjectURL(url)
+      if (url && !scheduledRevoke) URL.revokeObjectURL(url)
       exportPending.current = false
       if (mounted.current) setExporting(false)
     }

@@ -4,24 +4,76 @@
  * dismissed.
  */
 
-import { useEffect, useState } from 'react'
-import { useSession, useSessionSnapshot } from '../app/SessionContext'
+import { useEffect, useRef, useState } from 'react'
+import { useSession, useSessionSelector } from '../app/SessionContext'
 import { Icon } from './kit'
 import { ErrorDetailsButton } from '../ui/ErrorDetails'
 
 const LIFETIME_MS = { info: 3500, warn: 9000, error: 0 } as const
 
+interface ToastTimerState {
+  remainingMs: number
+  startedAt: number | null
+  timer: ReturnType<typeof setTimeout> | null
+}
+
 export function Toasts(): React.ReactNode {
   const session = useSession()
-  const { notices } = useSessionSnapshot()
+  const notices = useSessionSelector((s) => s.notices)
   const [expanded, setExpanded] = useState<ReadonlySet<number>>(() => new Set())
+  const timersRef = useRef<Map<number, ToastTimerState>>(new Map())
 
   useEffect(() => {
-    const timers = notices
-      .filter((notice) => LIFETIME_MS[notice.kind] > 0 && !expanded.has(notice.id))
-      .map((notice) => setTimeout(() => session.dismissNotice(notice.id), LIFETIME_MS[notice.kind]))
-    return () => timers.forEach(clearTimeout)
+    const timers = timersRef.current
+    const activeIds = new Set(notices.map((notice) => notice.id))
+
+    for (const [id, entry] of timers) {
+      if (!activeIds.has(id)) {
+        if (entry.timer !== null) clearTimeout(entry.timer)
+        timers.delete(id)
+      }
+    }
+
+    const now = Date.now()
+    for (const notice of notices) {
+      const lifetime = LIFETIME_MS[notice.kind]
+      if (lifetime <= 0) continue
+
+      let entry = timers.get(notice.id)
+      if (!entry) {
+        entry = { remainingMs: lifetime, startedAt: null, timer: null }
+        timers.set(notice.id, entry)
+      }
+
+      if (expanded.has(notice.id)) {
+        if (entry.timer !== null) {
+          clearTimeout(entry.timer)
+          entry.timer = null
+          if (entry.startedAt !== null) {
+            entry.remainingMs = Math.max(0, entry.remainingMs - (now - entry.startedAt))
+            entry.startedAt = null
+          }
+        }
+      } else if (entry.timer === null) {
+        const delay = entry.remainingMs
+        entry.startedAt = now
+        entry.timer = setTimeout(() => {
+          timers.delete(notice.id)
+          session.dismissNotice(notice.id)
+        }, delay)
+      }
+    }
   }, [notices, session, expanded])
+
+  useEffect(() => {
+    const timers = timersRef.current
+    return () => {
+      for (const entry of timers.values()) {
+        if (entry.timer !== null) clearTimeout(entry.timer)
+      }
+      timers.clear()
+    }
+  }, [])
 
   if (notices.length === 0) return null
   // The same warning fired twice in a row is one thing to read, not two.

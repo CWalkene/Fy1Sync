@@ -9,6 +9,7 @@ import type { PlatformId } from '../../core/types'
 import { savedRoomInput, savedRoomTarget } from '../../core/savedRoomIdentity'
 import { DirectStreamFields } from '../DirectStreamFields'
 import { ReadError } from '../ReadError'
+import { SafeImage } from '../../ui/SafeImage'
 import './favorites.css'
 
 const PLATFORMS = ['douyu', 'bilibili', 'huya', 'douyin', 'twitch', 'youtube', 'direct'] as const
@@ -52,9 +53,18 @@ export function RoomSummary({ room, showTimes = true }: { room: SavedRoom; showT
   const isDirect = room.platform === 'direct'
   const metadata = room.metadata
   const status = metadata?.status ?? 'unknown'
+  const placeholder = <span className="favorite-avatar favorite-placeholder" aria-hidden="true">{(metadata?.nickname || room.label).slice(0, 1)}</span>
   return <span className="favorite-summary">
-    {metadata?.avatarUrl ? <img className="favorite-avatar" src={metadata.avatarUrl} alt="" loading="lazy" draggable={false} onLoad={event => { event.currentTarget.style.visibility = '' }} onError={event => { event.currentTarget.style.visibility = 'hidden' }} />
-      : <span className="favorite-avatar favorite-placeholder" aria-hidden="true">{(metadata?.nickname || room.label).slice(0, 1)}</span>}
+    <SafeImage
+      className="favorite-avatar"
+      src={metadata?.avatarUrl}
+      alt=""
+      loading="lazy"
+      draggable={false}
+      onLoad={event => { event.currentTarget.style.visibility = '' }}
+      onError={event => { event.currentTarget.style.visibility = 'hidden' }}
+      fallback={placeholder}
+    />
     <span className="favorite-copy">
       <span className="favorite-name">{metadata?.nickname || room.label} <small>{PLATFORM_LABEL[room.platform as PlatformId] ?? '其他平台'}</small></span>
       <span className="favorite-title">{isDirect ? room.input : (metadata?.title || room.label)}</span>

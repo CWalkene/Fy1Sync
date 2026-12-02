@@ -7,7 +7,7 @@
  * big picture and the small one relocates live elements instead of remounting them.
  */
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { apiClient } from '../app/apiClient'
 import { useChromeInsets, useDockFold, useFullscreen, useMediaMount, useOverlayVisibility, usePublishedHeight } from '../app/hooks'
 import { useSession, useSessionSnapshot } from '../app/SessionContext'
@@ -86,10 +86,15 @@ function StudioView({ settingsAt, setSettingsAt }: {
   const session = useSession()
   const snapshot = useSessionSnapshot()
   const platformRooms = usePlatformRoomActivities()
-  const restrictedChatSources = SOURCE_ROLES.filter(role => {
-    const source = snapshot.media[role]
-    return source.status === 'ready' && (source.descriptor?.platform === 'youtube' || source.descriptor?.platform === 'twitch')
-  })
+  const officialStatus = snapshot.media.official.status
+  const officialPlatform = snapshot.media.official.descriptor?.platform
+  const commentaryStatus = snapshot.media.commentary.status
+  const commentaryPlatform = snapshot.media.commentary.descriptor?.platform
+  const restrictedChatSources = useMemo(() => SOURCE_ROLES.filter(role => {
+    const status = role === 'official' ? officialStatus : commentaryStatus
+    const platform = role === 'official' ? officialPlatform : commentaryPlatform
+    return status === 'ready' && (platform === 'youtube' || platform === 'twitch')
+  }), [officialStatus, officialPlatform, commentaryStatus, commentaryPlatform])
   const chatRoom = snapshot.danmaku.room
   const douyuRoom = chatRoom && /^[1-9][0-9]{0,11}$/.test(chatRoom) ? chatRoom : null
   const lottery = useDouyuLottery(douyuRoom, snapshot.danmaku.connected, {
@@ -143,11 +148,18 @@ function StudioView({ settingsAt, setSettingsAt }: {
   const fallbackSyncRun = useRef(0)
   const fallbackSyncOwned = useRef(false)
   const fallbackActivated = useRef(false)
-  const officialEverReady = useRef(false)
-  if (snapshot.media.official.status === 'ready') officialEverReady.current = true
-  else if (snapshot.media.official.status === 'empty') officialEverReady.current = false
+  const [officialEverReady, setOfficialEverReady] = useState(() => snapshot.media.official.status === 'ready')
+  useEffect(() => {
+    if (snapshot.media.official.status === 'ready') setOfficialEverReady(true)
+    else if (snapshot.media.official.status === 'empty') setOfficialEverReady(false)
+  }, [snapshot.media.official.status])
   const autoFallbackUnhealthySince = useRef<number | null>(null)
-  const manualReturnWhileUnhealthy = useRef(false)
+  const [manualReturnWhileUnhealthy, setManualReturnWhileUnhealthy] = useState(false)
+  const manualReturnWhileUnhealthyRef = useRef(false)
+  const markManualReturnWhileUnhealthy = useCallback((value: boolean) => {
+    manualReturnWhileUnhealthyRef.current = value
+    setManualReturnWhileUnhealthy(value)
+  }, [])
   const [addingStream, setAddingStream] = useState(false)
   // 赛程 opens over 添加直播间 or the player and closes back to whichever is behind it.
   const [scheduleFrom, setScheduleFrom] = useState<'intake' | 'source' | null>(null)
@@ -212,9 +224,11 @@ function StudioView({ settingsAt, setSettingsAt }: {
   const officialRecoveryPending = snapshot.playbackRecovery !== null && snapshot.playbackRecovery.role !== 'commentary'
   const officialAutoSyncRunning = snapshot.autoSync.phase !== 'idle' && snapshot.autoSync.phase !== 'done' && snapshot.autoSync.phase !== 'failed'
 
-  if (!officialUnhealthy || mainRole !== 'official') {
-    manualReturnWhileUnhealthy.current = false
-  }
+  useEffect(() => {
+    if (!officialUnhealthy || mainRole !== 'official') {
+      markManualReturnWhileUnhealthy(false)
+    }
+  }, [mainRole, markManualReturnWhileUnhealthy, officialUnhealthy])
 
   const restoreOfficialFromFallback = useCallback((state: OfficialFallbackState, notice?: string) => {
     fallbackSyncRun.current++
@@ -260,7 +274,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
   const handlePreviewSwap = useCallback(() => {
     if (officialFallback && mainRole === 'commentary' && otherRole === 'official') {
       if (isOfficialUnhealthy(assessOfficialHealth(session.snapshot))) {
-        manualReturnWhileUnhealthy.current = true
+        markManualReturnWhileUnhealthy(true)
       }
       restoreOfficialFromFallback(officialFallback)
       return
@@ -270,16 +284,16 @@ function StudioView({ settingsAt, setSettingsAt }: {
       return
     }
     session.swapRoles()
-  }, [enterOfficialFallback, mainRole, officialFallback, officialRecoveryPending, officialUnhealthy, otherRole, restoreOfficialFromFallback, session])
+  }, [enterOfficialFallback, mainRole, markManualReturnWhileUnhealthy, officialFallback, officialRecoveryPending, officialUnhealthy, otherRole, restoreOfficialFromFallback, session])
 
   const autoFallbackEligible = mainRole === 'official'
     && !officialFallback
-    && officialEverReady.current
+    && officialEverReady
     && snapshot.playing
     && !snapshot.qualityBusy.official
     && !snapshot.offsetBusy
     && !officialAutoSyncRunning
-    && !manualReturnWhileUnhealthy.current
+    && !manualReturnWhileUnhealthy
     && commentaryHealthy
     && shouldAutoFallbackHealth(officialHealth)
   const autoFallbackConfirmed = officialHealth === 'error'
@@ -305,7 +319,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
         || latest.qualityBusy.official
         || latest.offsetBusy
         || (latest.autoSync.phase !== 'idle' && latest.autoSync.phase !== 'done' && latest.autoSync.phase !== 'failed')
-        || manualReturnWhileUnhealthy.current
+        || manualReturnWhileUnhealthyRef.current
         || assessStreamHealth(latest, 'commentary') !== 'healthy'
         || !shouldAutoFallbackHealth(assessOfficialHealth(latest))
       ) return
@@ -328,7 +342,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
       // Wait for Session's microtask notification to deliver mainRole='commentary' right after switching.
       if (!fallbackActivated.current) return
       if (isOfficialUnhealthy(assessOfficialHealth(session.snapshot))) {
-        manualReturnWhileUnhealthy.current = true
+        markManualReturnWhileUnhealthy(true)
       }
       fallbackSyncRun.current++
       fallbackSyncOwned.current = false
@@ -439,6 +453,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
     }
   }, [
     mainRole,
+    markManualReturnWhileUnhealthy,
     officialAutoSyncRunning,
     officialFallback,
     officialHealth,
@@ -542,7 +557,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
     } else if (
       mainRole === 'official'
       && mainStatus === 'loading'
-      && !officialEverReady.current
+      && !officialEverReady
       && !snapshot.qualityBusy.official
       && otherStatus === 'ready'
       && !officialFallback
@@ -585,11 +600,14 @@ function StudioView({ settingsAt, setSettingsAt }: {
         session.setMainRole(target)
       }
     }
-  }, [mainRole, mainStatus, officialFallback, otherRole, otherStatus, previewHiddenByRole.official, session, snapshot.qualityBusy.official])
+  }, [mainRole, mainStatus, officialEverReady, officialFallback, otherRole, otherStatus, previewHiddenByRole.official, session, snapshot.qualityBusy.official])
+
+  const pendingCtrlRef = useRef<{ code: string; action: ShortcutAction } | null>(null)
+  const embeddedLoginOpenRef = useRef(false)
+  embeddedLoginOpenRef.current = embeddedLogin !== null
 
   useEffect(() => {
-    let pendingCtrl: { code: string; action: ShortcutAction } | null = null
-    const cancelPendingCtrl = (): void => { pendingCtrl = null }
+    const cancelPendingCtrl = (): void => { pendingCtrlRef.current = null }
     const isBlockedTarget = (target: EventTarget | null): boolean =>
       target instanceof Element && Boolean(target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), dialog, [role="dialog"], [role="alertdialog"]'))
     const runAction = (action: ShortcutAction, shiftKey: boolean): void => {
@@ -614,28 +632,29 @@ function StudioView({ settingsAt, setSettingsAt }: {
       }
     }
     const onKeyDown = (event: KeyboardEvent): void => {
+      const pendingCtrl = pendingCtrlRef.current
       if (pendingCtrl) {
         if (event.code === pendingCtrl.code && event.repeat) return
-        if (event.code !== pendingCtrl.code) pendingCtrl = null
+        if (event.code !== pendingCtrl.code) pendingCtrlRef.current = null
       }
       if (isControlShortcutCode(event.code)) {
         // Standalone Ctrl triggers on keyup so Ctrl+C / Ctrl+wheel chords never fire it.
-        if (!session.settings.shortcutsEnabled || embeddedLogin || event.defaultPrevented || event.altKey || event.metaKey || event.shiftKey || event.repeat || isBlockedTarget(event.target)) return
+        if (!session.settings.shortcutsEnabled || embeddedLoginOpenRef.current || event.defaultPrevented || event.altKey || event.metaKey || event.shiftKey || event.repeat || isBlockedTarget(event.target)) return
         const action = shortcutActionFor(session.settings.shortcuts, event.code)
-        if (action) pendingCtrl = { code: event.code, action }
+        if (action) pendingCtrlRef.current = { code: event.code, action }
         return
       }
-      if (!session.settings.shortcutsEnabled || embeddedLogin || event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey || isBlockedTarget(event.target)) return
+      if (!session.settings.shortcutsEnabled || embeddedLoginOpenRef.current || event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey || isBlockedTarget(event.target)) return
       const action = shortcutActionFor(session.settings.shortcuts, event.code)
       if (!action) return
       event.preventDefault()
       runAction(action, event.shiftKey)
     }
     const onKeyUp = (event: KeyboardEvent): void => {
-      const pending = pendingCtrl
+      const pending = pendingCtrlRef.current
       if (!pending) return
-      pendingCtrl = null
-      if (event.code !== pending.code || !session.settings.shortcutsEnabled || embeddedLogin || event.defaultPrevented || event.altKey || event.metaKey || event.shiftKey || isBlockedTarget(event.target)) return
+      pendingCtrlRef.current = null
+      if (event.code !== pending.code || !session.settings.shortcutsEnabled || embeddedLoginOpenRef.current || event.defaultPrevented || event.altKey || event.metaKey || event.shiftKey || isBlockedTarget(event.target)) return
       runAction(pending.action, false)
     }
     window.addEventListener('keydown', onKeyDown)
@@ -652,7 +671,14 @@ function StudioView({ settingsAt, setSettingsAt }: {
       window.removeEventListener('blur', cancelPendingCtrl)
       document.removeEventListener('visibilitychange', cancelPendingCtrl)
     }
-  }, [embeddedLogin, fullscreen, nudge, session, setChat, toggleOtherPreview])
+  }, [fullscreen, nudge, session, setChat, toggleOtherPreview])
+
+  const closeChat = useCallback(() => setChat(false), [setChat])
+  const closeSettings = useCallback(() => setSettingsAt(null), [setSettingsAt])
+  const hideOtherPreview = useCallback(() => setRolePreviewHidden(otherRole, true), [otherRole, setRolePreviewHidden])
+  const activateOfficialFallback = useCallback(() => enterOfficialFallback(), [enterOfficialFallback])
+  const watchDouyuFromSettings = useCallback((room: string) => { void loader.loadInput('commentary', room, 'douyu') }, [loader])
+  const fillFromSettings = useCallback((text: string) => { composer.fill(text); setChat(true) }, [composer, setChat])
 
   useEffect(() => {
     const ignoreFiles = (event: DragEvent): void => {
@@ -743,7 +769,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
                     fitStage={split}
                     safeInsets={stageInsets}
                     onUpscaleState={setCameraUpscale}
-                    onActivate={snapshot.media.official.status !== 'empty' ? () => enterOfficialFallback() : undefined}
+                    onActivate={snapshot.media.official.status !== 'empty' ? activateOfficialFallback : undefined}
                     attention={officialUnhealthy}
                     activateHint={cameraActivateHint(officialHealth)}
                   />
@@ -760,7 +786,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
                     commercialBreak={otherCommercialBreak}
                     statusBadge={previewStatusBadge}
                     onSwap={handlePreviewSwap}
-                    onHide={() => setRolePreviewHidden(otherRole, true)}
+                    onHide={hideOtherPreview}
                     onPlacedChange={setPreviewPlaced}
                   />
                 ) : (
@@ -829,7 +855,7 @@ function StudioView({ settingsAt, setSettingsAt }: {
         </main>
 
         {chatOpen && (
-          <ChatDrawer onClose={() => setChat(false)} onOpenSettings={openSettings} onOpenRecords={openRecords}
+          <ChatDrawer onClose={closeChat} onOpenSettings={openSettings} onOpenRecords={openRecords}
             douyuLottery={douyuRoom ? lottery : undefined} platformActivities={platformRooms.cards} restrictedChatSources={restrictedChatSources} />
         )}
 
@@ -838,9 +864,9 @@ function StudioView({ settingsAt, setSettingsAt }: {
           <ScheduleSheet onWatch={(url) => void loader.loadInput('official', url)} onClose={() => setScheduleFrom(null)} />
         )}
         {settingsAt && (
-          <SettingsSheet target={settingsAt} room={snapshot.danmaku.room} onClose={() => setSettingsAt(null)}
-            onWatch={(room) => void loader.loadInput('commentary', room, 'douyu')}
-            onFill={(text) => { composer.fill(text); setChat(true) }} />
+          <SettingsSheet target={settingsAt} room={snapshot.danmaku.room} onClose={closeSettings}
+            onWatch={watchDouyuFromSettings}
+            onFill={fillFromSettings} />
         )}
         {framing && (
           <CameraFraming

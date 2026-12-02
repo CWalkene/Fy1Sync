@@ -12,6 +12,7 @@ import {
   useSavedRoomLiveNotices, type SavedRoomLiveNotice,
 } from '../savedRooms'
 import { PLATFORM_LABEL } from '../sources'
+import { SafeImage } from '../../ui/SafeImage'
 
 /** Chromium has native popovers; jsdom (the unit tests) does not, and gets a plain fixed box. */
 const NATIVE_POPOVER = typeof HTMLElement !== 'undefined' && 'showPopover' in HTMLElement.prototype
@@ -117,9 +118,14 @@ function LiveNoticeCard({ notice }: { notice: SavedRoomLiveNotice }): React.Reac
     <div ref={cardRef} className="live-notice" role="status" aria-label={`${notice.name}（${platform}）已开播`}
       data-held={held} data-notice-key={notice.key}
       onPointerEnter={() => holdSavedRoomLiveNotice(notice.key, true)} onPointerLeave={() => holdSavedRoomLiveNotice(notice.key, false)}>
-      {notice.avatarUrl
-        ? <img className="live-notice-avatar" src={notice.avatarUrl} alt="" draggable={false} onError={event => { event.currentTarget.style.visibility = 'hidden' }} />
-        : <span className="live-notice-avatar is-placeholder" aria-hidden="true">{notice.name.slice(0, 1)}</span>}
+      <SafeImage
+        className="live-notice-avatar"
+        src={notice.avatarUrl}
+        alt=""
+        draggable={false}
+        onError={event => { event.currentTarget.style.visibility = 'hidden' }}
+        fallback={<span className="live-notice-avatar is-placeholder" aria-hidden="true">{notice.name.slice(0, 1)}</span>}
+      />
       <span className="live-notice-copy">
         <span className="live-notice-name">{notice.name}<small>{platform}</small></span>
         <span className="live-notice-what"><b>已开播</b>{notice.title && <span>{notice.title}</span>}</span>

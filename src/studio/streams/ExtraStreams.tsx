@@ -9,7 +9,7 @@ import { displayError } from '../../core/errorDetails'
  * own playback.
  */
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent } from 'react'
 import { apiClient } from '../../app/apiClient'
 import { useOptionalSession } from '../../app/SessionContext'
 import { loadSettings, youtubeResolveQuality, type AppSettings } from '../../app/settings'
@@ -37,7 +37,7 @@ const isPipState = (value: unknown): value is PipState =>
 /** The 同屏观看 panel's id, which the top bar's + button names as its popover target. */
 export const ADD_STREAM_POPOVER = 'add-stream'
 
-export function ExtraStreams({ adding, onAddingChange, primaryRef, safeInsets, children }: {
+export const ExtraStreams = memo(function ExtraStreams({ adding, onAddingChange, primaryRef, safeInsets, children }: {
   /** The "同屏观看" form is open. */
   adding: boolean
   onAddingChange: (adding: boolean) => void
@@ -56,11 +56,19 @@ export function ExtraStreams({ adding, onAddingChange, primaryRef, safeInsets, c
   const [selected, setSelected] = useState<string | null>(null)
   const [bounds, setBounds] = useState<Bounds>({ w: 0, h: 0 })
   const stage = useRef<HTMLDivElement | null>(null)
-  const splitDrag = useRef<{ pointerId: number; offset: number } | null>(null)
+  const dividerRef = useRef<HTMLDivElement | null>(null)
+  const splitDrag = useRef<{ pointerId: number; offset: number; ratio: number; rafId: number | null } | null>(null)
   const savedLayout = useRef(layout)
   const previousIds = useRef<ReadonlySet<string>>(new Set())
   // Windows closed here; a late response must not bring one back.
   const closed = useRef(new Set<string>())
+
+  useEffect(() => () => {
+    if (splitDrag.current?.rafId !== null && splitDrag.current?.rafId !== undefined) {
+      cancelAnimationFrame(splitDrag.current.rafId)
+    }
+    splitDrag.current = null
+  }, [])
 
   useEffect(() => {
     registry.hold()
@@ -181,6 +189,22 @@ export function ExtraStreams({ adding, onAddingChange, primaryRef, safeInsets, c
     return split?.direction === 'side-by-side' ? event.clientX - box.left : event.clientY - box.top
   }
 
+  const applySplitPreview = (ratio: number): void => {
+    const node = stage.current
+    if (node) {
+      node.style.setProperty('--xs-primary', `${ratio}fr`)
+      node.style.setProperty('--xs-secondary', `${1 - ratio}fr`)
+    }
+    dividerRef.current?.setAttribute('aria-valuenow', String(Math.round(ratio * 100)))
+  }
+  const finishSplitDrag = (): void => {
+    const drag = splitDrag.current
+    if (!drag) return
+    splitDrag.current = null
+    if (drag.rafId !== null) cancelAnimationFrame(drag.rafId)
+    setRatio(drag.ratio)
+  }
+
   return (
     <div className="streams-stage" ref={stage} data-split={split?.direction}
       style={split ? {
@@ -195,23 +219,37 @@ export function ExtraStreams({ adding, onAddingChange, primaryRef, safeInsets, c
         </div>}
       </div>
       {split && (split.divider > 0 ? (
-        <div className="xs-divider" role="separator" aria-label="分屏分隔线"
+        <div ref={dividerRef} className="xs-divider" role="separator" aria-label="分屏分隔线"
           aria-orientation={split.direction === 'side-by-side' ? 'vertical' : 'horizontal'}
           aria-valuemin={Math.round(split.min * 100)} aria-valuemax={Math.round(split.max * 100)} aria-valuenow={Math.round(split.ratio * 100)}
           aria-disabled={split.min === split.max || undefined} tabIndex={split.min < split.max ? 0 : undefined}
           onPointerDown={(event) => {
             if (event.button !== 0 || split.min === split.max) return
             const space = (split.direction === 'side-by-side' ? bounds.w : bounds.h) - split.divider
-            splitDrag.current = { pointerId: event.pointerId, offset: positionOnAxis(event) - split.ratio * space }
+            splitDrag.current = { pointerId: event.pointerId, offset: positionOnAxis(event) - split.ratio * space, ratio: split.ratio, rafId: null }
             event.currentTarget.setPointerCapture(event.pointerId)
           }}
           onPointerMove={(event) => {
             const drag = splitDrag.current
             if (!drag || drag.pointerId !== event.pointerId) return
             const space = (split.direction === 'side-by-side' ? bounds.w : bounds.h) - split.divider
-            if (space > 0) setRatio((positionOnAxis(event) - drag.offset) / space)
+            if (space <= 0) return
+            drag.ratio = Math.min(split.max, Math.max(split.min, (positionOnAxis(event) - drag.offset) / space))
+            if (drag.rafId === null) {
+              drag.rafId = requestAnimationFrame(() => {
+                if (!splitDrag.current) return
+                splitDrag.current.rafId = null
+                applySplitPreview(splitDrag.current.ratio)
+              })
+            }
           }}
-          onLostPointerCapture={() => { splitDrag.current = null }}
+          onPointerUp={(event) => {
+            if (splitDrag.current?.pointerId === event.pointerId) finishSplitDrag()
+          }}
+          onPointerCancel={(event) => {
+            if (splitDrag.current?.pointerId === event.pointerId) finishSplitDrag()
+          }}
+          onLostPointerCapture={finishSplitDrag}
           onKeyDown={(event) => {
             const [back, forward] = split.direction === 'side-by-side' ? ['ArrowLeft', 'ArrowRight'] : ['ArrowUp', 'ArrowDown']
             const ratio = event.key === back ? split.ratio - 0.02 : event.key === forward ? split.ratio + 0.02
@@ -260,7 +298,7 @@ export function ExtraStreams({ adding, onAddingChange, primaryRef, safeInsets, c
       </Popover>
     </div>
   )
-}
+})
 
 /** What to send for what was typed: a bare room needs its platform, a link speaks for itself. */
 export function openInputFor(
@@ -305,6 +343,11 @@ function AddStreamForm({ full, mode, onModeChange, onOpened }: {
   const [directOpen, setDirectOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [problem, setProblem, problemDetail] = useErrorState()
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
   const bareRoom = parseRoomInput(text)?.platform === null
 
   return (
@@ -320,10 +363,15 @@ function AddStreamForm({ full, mode, onModeChange, onOpened }: {
       setBusy(true)
       setProblem(null)
       void apiClient.feature('openStreamSession', openInputFor(text, roomPlatform, parsedDirect.options, session?.settings ?? loadSettings())).then((result) => {
+        if (!mounted.current) return
         setBusy(false)
         if (result.ok) onOpened(result.value)
         else setProblem(result)
-      }).catch(caught => { setBusy(false); setProblem(displayError(caught, '同屏直播间打开失败')) })
+      }).catch(caught => {
+        if (!mounted.current) return
+        setBusy(false)
+        setProblem(displayError(caught, '同屏直播间打开失败'))
+      })
     }}>
       <p className="xs-add-title">同屏观看</p>
       <Segmented label="同屏布局" value={mode} onChange={onModeChange}

@@ -1,7 +1,7 @@
 /** Studio-level state for non-Douyu platform danmaku sending, +1 repeat and native reply. */
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { apiClient } from '../app/apiClient'
-import { useSession, useSessionSnapshot } from '../app/SessionContext'
+import { useSession, useSessionSelector } from '../app/SessionContext'
 import {
   BILIBILI_MESSAGE_DEFAULT_LIMIT,
   BILIBILI_SEND_COOLDOWN_MS,
@@ -57,7 +57,10 @@ function readCooldownSeconds(deadlineMs: number): number {
 
 export function PlatformComposerProvider({ children }: { children: React.ReactNode }): React.ReactNode {
   const session = useSession()
-  const { danmaku } = useSessionSnapshot()
+  const danmaku = useSessionSelector(
+    (s) => ({ connected: s.danmaku.connected, room: s.danmaku.room }),
+    (a, b) => a.connected === b.connected && a.room === b.room,
+  )
   const room = isBilibiliSendRoom(danmaku.room) ? danmaku.room : null
   const connected = room !== null && danmaku.connected
 

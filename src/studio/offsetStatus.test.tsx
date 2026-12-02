@@ -5,7 +5,11 @@ import { SyncCapsule } from './sync'
 
 let session: Session
 let snapshot: SessionSnapshot
-vi.mock('../app/SessionContext', () => ({ useSession: () => session, useSessionSnapshot: () => snapshot }))
+vi.mock('../app/SessionContext', () => ({
+  useSession: () => session,
+  useSessionSnapshot: () => snapshot,
+  useSessionSelector: <T,>(selector: (state: SessionSnapshot) => T) => selector(snapshot),
+}))
 
 beforeEach(() => {
   session = new Session({ createSampler: () => null })

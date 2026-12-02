@@ -253,6 +253,11 @@ function SideTabList<T extends string>({ id, label, tabs, value, onChange, panel
   panelId: string
   children?: React.ReactNode
 }): React.ReactNode {
+  const focusRaf = useRef<number | null>(null)
+  useEffect(() => () => {
+    if (focusRaf.current !== null) cancelAnimationFrame(focusRaf.current)
+    focusRaf.current = null
+  }, [])
   const current = tabs.find(tab => tab.id === value) ?? tabs[0]
   const move = (event: React.KeyboardEvent<HTMLElement>): void => {
     if (!current || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
@@ -266,7 +271,9 @@ function SideTabList<T extends string>({ id, label, tabs, value, onChange, panel
     const target = document.getElementById(`${id}-${next.id}`)
     target?.focus()
     // Switching platforms can replace the nested layout, so restore focus after that mount.
-    requestAnimationFrame(() => {
+    if (focusRaf.current !== null) cancelAnimationFrame(focusRaf.current)
+    focusRaf.current = requestAnimationFrame(() => {
+      focusRaf.current = null
       if (target?.isConnected) return
       const list = [...scope.querySelectorAll<HTMLElement>('[role="tablist"]')].find(node => node.getAttribute('aria-label') === label)
       list?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus()

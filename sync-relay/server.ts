@@ -5,9 +5,10 @@
  * bounded payload size, protocol version negotiation, and room lifecycle sweeping.
  */
 
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import type { Duplex } from 'node:stream'
 import { WebSocketServer, WebSocket, type RawData } from 'ws'
 import {
   MAX_WS_MESSAGE_BYTES,
@@ -24,12 +25,23 @@ import { RoomManager, type RoomManagerOptions, type RoomStateView } from './room
 const MAX_SESSION_VIOLATIONS = 8
 const MAX_IP_VIOLATIONS_PER_SECOND = 16
 const POLICY_CLOSE_TIMEOUT_MS = 1_000
+const MAX_HTTP_HEADER_BYTES = 8_192
+const MAX_HTTP_HEADERS_COUNT = 64
+const FINGERPRINT_REQUEST_TTL_MS = 15_000
+const MAX_PENDING_FINGERPRINT_REQUESTS = 4_096
+const DEFAULT_FINGERPRINT_REQUEST_INTERVAL_MS = 2_000
 const RATE_LIMIT_CLOSE_REASON = '发送过于频繁，连接已关闭'
 const INVALID_MESSAGE_CLOSE_REASON = '收到过多无效消息，连接已关闭'
 
 interface InboundRateBucket {
   messages: number
   violations: number
+}
+
+interface PendingFingerprintRequest {
+  requesterId: string
+  targetId: string
+  expiresAt: number
 }
 
 export interface SyncRelayServerOptions extends RoomManagerOptions {
@@ -41,8 +53,14 @@ export interface SyncRelayServerOptions extends RoomManagerOptions {
   maxConnectionsPerIp?: number
   helloTimeoutMs?: number
   maxSocketBufferedBytes?: number
+  /** Minimum interval in ms between `request_fingerprint` calls on a single connection (default 2000). */
+  fingerprintRequestIntervalMs?: number
   /** Only read X-Forwarded-For / X-Real-IP when explicitly deployed behind a trusted reverse proxy. */
   trustProxy?: boolean
+  /** Number of trusted reverse proxy hops appending to X-Forwarded-For (overrides boolean trustProxy when set). */
+  trustProxyHops?: number
+  /** Allowed browser Origin values on WebSocket upgrade; requests without an Origin header (desktop clients) are allowed. */
+  allowedOrigins?: readonly string[]
 }
 
 interface ClientSession {
@@ -56,6 +74,7 @@ interface ClientSession {
   alive: boolean
   rateWindowSec: number
   rateWindowCount: number
+  lastFingerprintRequestAt: number | null
   violations: number
   disconnected: boolean
 }
@@ -72,8 +91,10 @@ export class SyncRelayServer {
   private readonly maxConnectionsPerIp: number
   private readonly helloTimeoutMs: number
   private readonly maxSocketBufferedBytes: number
-  private readonly trustProxy: boolean
-  private readonly salt = Math.random().toString(36).slice(2)
+  private readonly fingerprintRequestIntervalMs: number
+  private readonly trustProxyHops: number
+  private readonly allowedOrigins: ReadonlySet<string>
+  private readonly salt = randomBytes(16).toString('hex')
 
   private readonly httpServer: Server
   private readonly wss: WebSocketServer
@@ -83,6 +104,7 @@ export class SyncRelayServer {
   private inboundWindowSec = 0
   private readonly roomSessions = new Map<string, Set<ClientSession>>()
   private readonly memberSockets = new Map<string, ClientSession>()
+  private readonly pendingFingerprintRequests = new Map<string, PendingFingerprintRequest>()
   private sweepTimer: ReturnType<typeof setInterval> | null = null
   private pingTimer: ReturnType<typeof setInterval> | null = null
   private started = false
@@ -99,9 +121,14 @@ export class SyncRelayServer {
     this.maxConnectionsPerIp = options.maxConnectionsPerIp ?? 16
     this.helloTimeoutMs = options.helloTimeoutMs ?? 10_000
     this.maxSocketBufferedBytes = options.maxSocketBufferedBytes ?? 512 * 1024
-    this.trustProxy = options.trustProxy ?? false
+    this.fingerprintRequestIntervalMs = options.fingerprintRequestIntervalMs ?? DEFAULT_FINGERPRINT_REQUEST_INTERVAL_MS
+    this.trustProxyHops = options.trustProxyHops !== undefined
+      ? Math.max(0, Math.floor(options.trustProxyHops))
+      : (options.trustProxy ? 1 : 0)
+    this.allowedOrigins = new Set((options.allowedOrigins ?? []).map(origin => origin.trim()).filter(Boolean))
 
-    this.httpServer = createServer((req, res) => this.handleHttp(req, res))
+    this.httpServer = createServer({ maxHeaderSize: MAX_HTTP_HEADER_BYTES }, (req, res) => this.handleHttp(req, res))
+    this.httpServer.maxHeadersCount = MAX_HTTP_HEADERS_COUNT
     this.httpServer.headersTimeout = 10_000
     this.httpServer.requestTimeout = 15_000
     this.httpServer.keepAliveTimeout = 5_000
@@ -116,21 +143,23 @@ export class SyncRelayServer {
     })
 
     this.httpServer.on('upgrade', (req, socket, head) => {
+      socket.on('error', () => { socket.destroy() })
+      if (!this.isOriginAllowed(req.headers.origin)) {
+        this.rejectUpgrade(socket, 'HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+        return
+      }
       if (this.sessions.size >= this.maxConnections) {
-        socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n')
-        socket.destroy()
+        this.rejectUpgrade(socket, 'HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n')
         return
       }
       const pathname = this.parsePathname(req.url)
       if (pathname !== SYNC_WS_PATH) {
-        socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n')
-        socket.destroy()
+        this.rejectUpgrade(socket, 'HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n')
         return
       }
       const rateKey = this.hashRateKey(req)
       if ((this.connectionsByRateKey.get(rateKey) ?? 0) >= this.maxConnectionsPerIp) {
-        socket.write('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n')
-        socket.destroy()
+        this.rejectUpgrade(socket, 'HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n')
         return
       }
       this.incrementIpCount(rateKey)
@@ -189,6 +218,7 @@ export class SyncRelayServer {
     this.inboundByRateKey.clear()
     this.roomSessions.clear()
     this.memberSockets.clear()
+    this.pendingFingerprintRequests.clear()
     await new Promise<void>(resolve => this.wss.close(() => resolve()))
     if (this.started) {
       this.started = false
@@ -236,16 +266,28 @@ export class SyncRelayServer {
     }
   }
 
+  private rejectUpgrade(socket: Duplex, responseHead: string): void {
+    if (socket.writable && !socket.destroyed) {
+      try { socket.write(responseHead) } catch { /* ignore */ }
+    }
+    socket.destroy()
+  }
+
+  private isOriginAllowed(origin: string | undefined): boolean {
+    if (origin === undefined) return true
+    return this.allowedOrigins.has(origin.trim())
+  }
+
   private resolveClientAddress(req: IncomingMessage): string {
     const remote = req.socket.remoteAddress || 'unknown'
-    if (!this.trustProxy) return remote
-    // Behind a single trusted reverse proxy, use the rightmost X-Forwarded-For entry added by the proxy
-    // (ignoring spoofed client prefixes) or fall back to X-Real-IP.
+    if (this.trustProxyHops <= 0) return remote
+    // Walk back `trustProxyHops` entries from the right of X-Forwarded-For so spoofed client
+    // prefixes cannot override the address recorded by the outermost trusted proxy.
     const xff = req.headers['x-forwarded-for']
     const xffRaw = Array.isArray(xff) ? xff.join(',') : xff
     if (typeof xffRaw === 'string' && xffRaw.trim()) {
       const parts = xffRaw.split(',').map(part => part.trim()).filter(Boolean)
-      if (parts.length > 0) return parts[parts.length - 1]!
+      if (parts.length > 0) return parts[Math.max(0, parts.length - this.trustProxyHops)]!
     }
     const realIp = req.headers['x-real-ip']
     if (typeof realIp === 'string' && realIp.trim()) return realIp.trim()
@@ -280,6 +322,7 @@ export class SyncRelayServer {
       alive: true,
       rateWindowSec: 0,
       rateWindowCount: 0,
+      lastFingerprintRequestAt: null,
       violations: 0,
       disconnected: false,
     }
@@ -326,9 +369,7 @@ export class SyncRelayServer {
   private expireUnauthenticatedSession(session: ClientSession): void {
     if (session.helloDone || session.disconnected) return
     this.send(session.socket, { type: 'error', code: 'hello-required', message: '协议握手超时' })
-    try { session.socket.close(1008, 'hello-timeout') } catch {
-      try { session.socket.terminate() } catch { /* ignore */ }
-    }
+    this.closeInbound(session, 'hello-timeout')
   }
 
   private countInbound(session: ClientSession): InboundRateBucket | undefined {
@@ -342,9 +383,17 @@ export class SyncRelayServer {
       this.inboundWindowSec = sec
       this.inboundByRateKey.clear()
     }
+    if (this.maxRateLimitBuckets <= 0) return undefined
     let bucket = this.inboundByRateKey.get(session.rateKey)
-    if (!bucket) {
-      if (this.inboundByRateKey.size >= this.maxRateLimitBuckets) return
+    if (bucket) {
+      this.inboundByRateKey.delete(session.rateKey)
+      this.inboundByRateKey.set(session.rateKey, bucket)
+    } else {
+      while (this.inboundByRateKey.size >= this.maxRateLimitBuckets) {
+        const oldestKey = this.inboundByRateKey.keys().next().value
+        if (oldestKey === undefined) break
+        this.inboundByRateKey.delete(oldestKey)
+      }
       bucket = { messages: 0, violations: 0 }
       this.inboundByRateKey.set(session.rateKey, bucket)
     }
@@ -355,12 +404,12 @@ export class SyncRelayServer {
   private allowInbound(session: ClientSession): boolean {
     if (session.socket.readyState !== WebSocket.OPEN) return false
     const bucket = this.countInbound(session)
-    if (!bucket || session.rateWindowCount > this.maxMessagesPerSecond
-      || bucket.messages > this.maxMessagesPerIpPerSecond) {
+    if (session.rateWindowCount > this.maxMessagesPerSecond
+      || (bucket !== undefined && bucket.messages > this.maxMessagesPerIpPerSecond)) {
       this.closeInbound(session, RATE_LIMIT_CLOSE_REASON)
       return false
     }
-    if (bucket.violations >= MAX_IP_VIOLATIONS_PER_SECOND) {
+    if (bucket !== undefined && bucket.violations >= MAX_IP_VIOLATIONS_PER_SECOND) {
       this.closeInbound(session, INVALID_MESSAGE_CLOSE_REASON)
       return false
     }
@@ -368,10 +417,10 @@ export class SyncRelayServer {
   }
 
   private rejectInvalidMessage(session: ClientSession, code: 'invalid-message' | 'hello-required', message: string): void {
-    const bucket = this.inboundByRateKey.get(session.rateKey)!
-    bucket.violations++
+    const bucket = this.inboundByRateKey.get(session.rateKey)
+    if (bucket) bucket.violations++
     session.violations++
-    if (session.violations >= MAX_SESSION_VIOLATIONS || bucket.violations >= MAX_IP_VIOLATIONS_PER_SECOND) {
+    if (session.violations >= MAX_SESSION_VIOLATIONS || (bucket?.violations ?? 0) >= MAX_IP_VIOLATIONS_PER_SECOND) {
       this.closeInbound(session, INVALID_MESSAGE_CLOSE_REASON)
       return
     }
@@ -383,8 +432,15 @@ export class SyncRelayServer {
     if (socket.readyState === WebSocket.CLOSED || socket.isPaused) return
     // Stop new reads immediately and give the close frame a short time to flush.
     socket.pause()
-    socket.close(1008, reason)
-    const timer = setTimeout(() => socket.terminate(), POLICY_CLOSE_TIMEOUT_MS)
+    try {
+      socket.close(1008, reason)
+    } catch {
+      try { socket.terminate() } catch { /* ignore */ }
+      return
+    }
+    const timer = setTimeout(() => {
+      try { socket.terminate() } catch { /* ignore */ }
+    }, POLICY_CLOSE_TIMEOUT_MS)
     timer.unref?.()
     socket.once('close', () => clearTimeout(timer))
   }
@@ -544,6 +600,21 @@ export class SyncRelayServer {
           this.send(session.socket, { type: 'error', code: 'not-in-room', message: '当前未加入房间' })
           return
         }
+        const now = this.now()
+        if (this.fingerprintRequestIntervalMs > 0
+          && session.lastFingerprintRequestAt !== null
+          && now - session.lastFingerprintRequestAt < this.fingerprintRequestIntervalMs) {
+          this.send(session.socket, {
+            type: 'fingerprint_response',
+            roomCode: session.roomCode,
+            requestId: msg.requestId,
+            fromMemberId: msg.targetMemberId,
+            ok: false,
+            reason: 'rate-limited',
+          })
+          return
+        }
+        session.lastFingerprintRequestAt = now
         const target = this.memberSockets.get(this.memberKey(session.roomCode, msg.targetMemberId))
         if (!target || target.socket.readyState !== WebSocket.OPEN) {
           this.send(session.socket, {
@@ -556,6 +627,7 @@ export class SyncRelayServer {
           })
           return
         }
+        this.recordPendingFingerprintRequest(session.roomCode, msg.requestId, session.memberId, msg.targetMemberId, now)
         this.send(target.socket, {
           type: 'fingerprint_request',
           roomCode: session.roomCode,
@@ -567,6 +639,17 @@ export class SyncRelayServer {
       }
       case 'fingerprint_response': {
         if (!session.roomCode || !session.memberId) return
+        const fpKey = this.fingerprintRequestKey(session.roomCode, msg.requestId)
+        const pending = this.pendingFingerprintRequests.get(fpKey)
+        if (!pending) return
+        if (pending.expiresAt <= this.now()) {
+          this.pendingFingerprintRequests.delete(fpKey)
+          return
+        }
+        if (pending.targetId !== session.memberId || pending.requesterId !== msg.toMemberId) {
+          return
+        }
+        this.pendingFingerprintRequests.delete(fpKey)
         const recipient = this.memberSockets.get(this.memberKey(session.roomCode, msg.toMemberId))
         if (!recipient || recipient.socket.readyState !== WebSocket.OPEN) return
         // Enforce strict send backpressure before forwarding large fingerprint payloads.
@@ -678,11 +761,16 @@ export class SyncRelayServer {
         }
       }
     }
+    this.pruneExpiredFingerprintRequests(now)
     this.manager.sweep(now)
   }
 
   private applyRoomSweep({ updated, destroyed }: ReturnType<RoomManager['sweep']>): void {
     for (const code of destroyed) {
+      const prefix = `${code}:`
+      for (const key of this.pendingFingerprintRequests.keys()) {
+        if (key.startsWith(prefix)) this.pendingFingerprintRequests.delete(key)
+      }
       const bucket = this.roomSessions.get(code)
       if (!bucket) continue
       for (const session of bucket) {
@@ -758,5 +846,39 @@ export class SyncRelayServer {
 
   private memberKey(roomCode: string, memberId: string): string {
     return `${roomCode}:${memberId}`
+  }
+
+  private fingerprintRequestKey(roomCode: string, requestId: string): string {
+    return `${roomCode}:${requestId}`
+  }
+
+  private pruneExpiredFingerprintRequests(now: number): void {
+    for (const [key, entry] of this.pendingFingerprintRequests) {
+      if (entry.expiresAt <= now) this.pendingFingerprintRequests.delete(key)
+    }
+  }
+
+  private recordPendingFingerprintRequest(
+    roomCode: string,
+    requestId: string,
+    requesterId: string,
+    targetId: string,
+    now: number,
+  ): void {
+    const key = this.fingerprintRequestKey(roomCode, requestId)
+    this.pendingFingerprintRequests.delete(key)
+    if (this.pendingFingerprintRequests.size >= MAX_PENDING_FINGERPRINT_REQUESTS) {
+      this.pruneExpiredFingerprintRequests(now)
+      while (this.pendingFingerprintRequests.size >= MAX_PENDING_FINGERPRINT_REQUESTS) {
+        const oldestKey = this.pendingFingerprintRequests.keys().next().value
+        if (oldestKey === undefined) break
+        this.pendingFingerprintRequests.delete(oldestKey)
+      }
+    }
+    this.pendingFingerprintRequests.set(key, {
+      requesterId,
+      targetId,
+      expiresAt: now + FINGERPRINT_REQUEST_TTL_MS,
+    })
   }
 }

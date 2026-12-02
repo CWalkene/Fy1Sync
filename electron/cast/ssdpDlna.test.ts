@@ -83,6 +83,18 @@ describe('SSDP & DLNA SSRF protection and SOAP control', () => {
       </device>
     </root>`
     expect(parseDlnaDeviceXml(xmlWithEvilUrlBase, 'http://192.168.1.50:8080/desc.xml')).toBeNull()
+
+    // Non-backtracking XML index scan handles namespaced tags and pathological unclosed tags in linear time
+    const nsXml = `<ns:root><ns:device><ns:friendlyName>NS TV</ns:friendlyName><ns:UDN>uuid:ns-tv</ns:UDN><ns:serviceList><ns:service attr="1"><ns:serviceType>urn:schemas-upnp-org:service:AVTransport:1</ns:serviceType><ns:controlURL>/ns/av</ns:controlURL></ns:service></ns:serviceList></ns:device></ns:root>`
+    expect(parseDlnaDeviceXml(nsXml, 'http://192.168.1.50:8080/desc.xml')).toMatchObject({
+      id: 'uuid:ns-tv',
+      friendlyName: 'NS TV',
+      avTransportControlUrl: 'http://192.168.1.50:8080/ns/av',
+    })
+    const pathological = '<service>'.repeat(20_000)
+    const startMs = performance.now()
+    expect(parseDlnaDeviceXml(pathological, 'http://192.168.1.50:8080/desc.xml')).toBeNull()
+    expect(performance.now() - startMs).toBeLessThan(200)
   })
 
   it('times out a stalled DLNA response body after receiving headers', async () => {

@@ -175,8 +175,9 @@ export class RoomManager {
       if (rateKey) this.recordJoinFailure(rateKey, now)
       return { ok: false, code: 'room-not-found', message: '房间不存在或已过期' }
     }
-    this.pruneRoomMembers(room, now)
+    const pruned = this.pruneRoomMembers(room, now)
     if (!this.rooms.has(roomCode)) {
+      if (pruned) this.onSweep?.({ updated: [], destroyed: [roomCode] })
       if (rateKey) this.recordJoinFailure(rateKey, now)
       return { ok: false, code: 'room-not-found', message: '房间不存在或已过期' }
     }
@@ -205,6 +206,7 @@ export class RoomManager {
     }
 
     if (room.members.size >= this.maxMembersPerRoom) {
+      if (pruned) this.onSweep?.({ updated: [this.snapshot(room)], destroyed: [] })
       return { ok: false, code: 'room-full', message: `房间人数已满（最多 ${this.maxMembersPerRoom} 人）` }
     }
 

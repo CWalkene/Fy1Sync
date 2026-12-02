@@ -4,8 +4,23 @@ const port = Number(process.env.SYNC_RELAY_PORT ?? '5082')
 if (!Number.isInteger(port) || port < 0 || port > 65_535) throw new Error('Invalid SYNC_RELAY_PORT')
 const host = process.env.SYNC_RELAY_HOST ?? '127.0.0.1'
 const trustProxy = process.env.SYNC_RELAY_TRUST_PROXY === '1' || process.env.SYNC_RELAY_TRUST_PROXY === 'true'
+const rawTrustProxyHops = process.env.SYNC_RELAY_TRUST_PROXY_HOPS?.trim()
+let trustProxyHops: number | undefined
+if (rawTrustProxyHops) {
+  const parsed = Number(rawTrustProxyHops)
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 16) throw new Error('Invalid SYNC_RELAY_TRUST_PROXY_HOPS')
+  trustProxyHops = parsed
+}
+const allowedOrigins = process.env.SYNC_RELAY_ALLOWED_ORIGINS
+  ?.split(',')
+  .map(item => item.trim())
+  .filter(Boolean)
 
-const server = new SyncRelayServer({ trustProxy })
+const server = new SyncRelayServer({
+  trustProxy,
+  ...(trustProxyHops !== undefined ? { trustProxyHops } : {}),
+  ...(allowedOrigins && allowedOrigins.length > 0 ? { allowedOrigins } : {}),
+})
 
 const stop = () => {
   void server.dispose().then(() => {

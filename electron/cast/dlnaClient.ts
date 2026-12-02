@@ -57,10 +57,83 @@ function unescapeXml(text: string): string {
     .replaceAll('&amp;', '&')
 }
 
+const XML_PREFIX_PATTERN = /^[a-z0-9_-]+$/
+
+function extractXmlTagBlocks(xml: string, tagName: string, limit?: number): string[] {
+  const results: string[] = []
+  const lower = xml.toLowerCase()
+  const target = tagName.toLowerCase()
+  const len = lower.length
+  let cursor = 0
+
+  while (cursor < len) {
+    const openIdx = lower.indexOf(target, cursor)
+    if (openIdx < 0) break
+
+    const afterNameIdx = openIdx + target.length
+    if (afterNameIdx >= len) break
+    const afterChar = lower[afterNameIdx]!
+    if (afterChar !== '>' && afterChar !== '/' && afterChar !== ' ' && afterChar !== '\t' && afterChar !== '\r' && afterChar !== '\n') {
+      cursor = afterNameIdx
+      continue
+    }
+
+    let lt = openIdx - 1
+    if (lt >= 0 && lower[lt] === ':') {
+      const colonIdx = lt
+      lt -= 1
+      while (lt >= 0 && lower[lt] !== '<' && lower[lt] !== '>' && lower[lt] !== ' ' && lower[lt] !== '\t' && lower[lt] !== '\r' && lower[lt] !== '\n') {
+        lt -= 1
+      }
+      if (lt < 0 || lower[lt] !== '<' || !XML_PREFIX_PATTERN.test(lower.slice(lt + 1, colonIdx))) {
+        cursor = afterNameIdx
+        continue
+      }
+    } else if (lt < 0 || lower[lt] !== '<') {
+      cursor = afterNameIdx
+      continue
+    }
+
+    const openGt = lower.indexOf('>', afterNameIdx)
+    if (openGt < 0) break
+    if (lower[openGt - 1] === '/') {
+      cursor = openGt + 1
+      continue
+    }
+
+    const contentStart = openGt + 1
+    let closeSearch = contentStart
+    let matchedCloseStart = -1
+    let matchedCloseEnd = -1
+    while (closeSearch < len) {
+      const closeTagStart = lower.indexOf('</', closeSearch)
+      if (closeTagStart < 0) break
+      const closeGt = lower.indexOf('>', closeTagStart + 2)
+      if (closeGt < 0) break
+      const rawCloseName = lower.slice(closeTagStart + 2, closeGt).trim()
+      const colon = rawCloseName.indexOf(':')
+      const closeLocal = colon >= 0 ? rawCloseName.slice(colon + 1) : rawCloseName
+      const closePrefixOk = colon < 0 || XML_PREFIX_PATTERN.test(rawCloseName.slice(0, colon))
+      if (closePrefixOk && closeLocal === target) {
+        matchedCloseStart = closeTagStart
+        matchedCloseEnd = closeGt + 1
+        break
+      }
+      closeSearch = closeGt + 1
+    }
+
+    if (matchedCloseStart < 0) break
+    results.push(xml.slice(contentStart, matchedCloseStart))
+    cursor = matchedCloseEnd
+    if (limit !== undefined && results.length >= limit) break
+  }
+
+  return results
+}
+
 function readXmlTag(xml: string, tagName: string): string | undefined {
-  const re = new RegExp(`<(?:[a-zA-Z0-9_-]+:)?${tagName}(?:\\s[^>]*)?>([\\s\\S]*?)</(?:[a-zA-Z0-9_-]+:)?${tagName}>`, 'i')
-  const match = re.exec(xml)
-  return match ? unescapeXml(match[1]!.trim()) : undefined
+  const blocks = extractXmlTagBlocks(xml, tagName, 1)
+  return blocks.length > 0 ? unescapeXml(blocks[0]!.trim()) : undefined
 }
 
 function resolveSameOriginControlUrl(
@@ -99,7 +172,7 @@ export function parseDlnaDeviceXml(xml: string, locationUrl: string, allowLoopba
     if (parsedUrlBase.origin !== locationBase.origin) return null
     effectiveBase = parsedUrlBase
   }
-  const serviceBlocks = xml.match(/<(?:[a-zA-Z0-9_-]+:)?service(?:\s[^>]*)?>[\s\S]*?<\/(?:[a-zA-Z0-9_-]+:)?service>/gi) ?? []
+  const serviceBlocks = extractXmlTagBlocks(xml, 'service')
   let avControlRaw: string | undefined
   let cmControlRaw: string | undefined
   for (const block of serviceBlocks) {

@@ -372,6 +372,16 @@ describe('SyncRelayServer', () => {
     await sender.nextMessage()
     if (joined.type !== 'room_joined') throw new Error('expected room_joined')
 
+    // Register a legitimate pending fingerprint request before simulating receiver backpressure.
+    slow.ws.send(JSON.stringify({
+      type: 'request_fingerprint',
+      requestId: 'fp-backpressure',
+      targetMemberId: created.memberId,
+      maxSeconds: 20,
+    }))
+    const fpReq = await sender.nextMessage()
+    expect(fpReq.type).toBe('fingerprint_request')
+
     // Simulate a stalled receiver whose server-side WebSocket bufferedAmount exceeds maxSocketBufferedBytes.
     const internalSockets = (server as unknown as { memberSockets: Map<string, { socket: WebSocket }> }).memberSockets
     const slowServerSocket = internalSockets.get(`${created.roomCode}:${joined.memberId}`)!.socket
@@ -392,5 +402,102 @@ describe('SyncRelayServer', () => {
     const slowClose = await slow.closed
     expect(slowClose.code).toBe(1006)
     sender.ws.close()
+  })
+
+  it('validates Origin header on upgrade, supports multi-hop trustProxyHops, and evicts inbound rate buckets instead of kicking clients', async () => {
+    const server = new SyncRelayServer({
+      trustProxyHops: 2,
+      allowedOrigins: ['https://allowed.example'],
+      maxRateLimitBuckets: 1,
+      maxCreatesPerWindow: 1,
+      createRateWindowMs: 60_000,
+    })
+    servers.push(server)
+    const { port } = await server.start('127.0.0.1', 0)
+    const url = `ws://127.0.0.1:${port}${SYNC_WS_PATH}`
+
+    // Unexpected browser Origin is rejected with 403, while allowlisted Origin and desktop (no Origin) succeed.
+    await expect(connectClient(url, { origin: 'https://evil.example' })).rejects.toThrow(/403/)
+    const allowed = await connectClient(url, { origin: 'https://allowed.example', 'x-forwarded-for': '9.9.9.9, 198.51.100.1, 10.0.0.1' })
+    const sameHopClient = await connectClient(url, { 'x-forwarded-for': '8.8.8.8, 198.51.100.1, 10.0.0.2' })
+    const otherClient = await connectClient(url, { 'x-forwarded-for': '198.51.100.2, 10.0.0.1' })
+
+    for (const c of [allowed, sameHopClient, otherClient]) {
+      c.ws.send(JSON.stringify({ type: 'hello', protocolVersion: SYNC_PROTOCOL_VERSION, appVersion: '0.6.1' }))
+      expect((await c.nextMessage()).type).toBe('welcome')
+    }
+
+    // With trustProxyHops=2, 198.51.100.1 is the resolved client IP for both allowed and sameHopClient.
+    allowed.ws.send(JSON.stringify({ type: 'create_room', nickname: 'H1' }))
+    expect((await allowed.nextMessage()).type).toBe('room_joined')
+    sameHopClient.ws.send(JSON.stringify({ type: 'create_room', nickname: 'H2' }))
+    expect(await sameHopClient.nextMessage()).toMatchObject({ type: 'error', code: 'rate-limited' })
+
+    // With maxRateLimitBuckets=1, otherClient evicts the oldest bucket rather than being kicked.
+    otherClient.ws.send(JSON.stringify({ type: 'clock_ping', seq: 1 }))
+    expect(await otherClient.nextMessage()).toMatchObject({ type: 'clock_pong', seq: 1 })
+    allowed.ws.send(JSON.stringify({ type: 'clock_ping', seq: 2 }))
+    expect(await allowed.nextMessage()).toMatchObject({ type: 'clock_pong', seq: 2 })
+
+    allowed.ws.close()
+    sameHopClient.ws.close()
+    otherClient.ws.close()
+  })
+
+  it('enforces pendingFingerprintRequests validation, one-time consumption, TTL expiry, and per-connection request_fingerprint rate limiting', async () => {
+    let now = 10_000
+    const server = new SyncRelayServer({ now: () => now, fingerprintRequestIntervalMs: 2_000 })
+    servers.push(server)
+    const { port } = await server.start('127.0.0.1', 0)
+    const url = `ws://127.0.0.1:${port}${SYNC_WS_PATH}`
+
+    const a = await connectClient(url)
+    const b = await connectClient(url)
+    for (const c of [a, b]) {
+      c.ws.send(JSON.stringify({ type: 'hello', protocolVersion: SYNC_PROTOCOL_VERSION, appVersion: '0.6.1' }))
+      await c.nextMessage()
+    }
+    a.ws.send(JSON.stringify({ type: 'create_room', nickname: 'Alice' }))
+    const created = await a.nextMessage()
+    if (created.type !== 'room_joined') throw new Error('expected room_joined')
+    b.ws.send(JSON.stringify({ type: 'join_room', roomCode: created.roomCode, nickname: 'Bob' }))
+    const joined = await b.nextMessage()
+    await a.nextMessage()
+    if (joined.type !== 'room_joined') throw new Error('expected room_joined')
+
+    // Unsolicited fingerprint_response must be dropped.
+    a.ws.send(JSON.stringify({
+      type: 'fingerprint_response',
+      requestId: 'unsolicited-1',
+      toMemberId: joined.memberId,
+      ok: false,
+      reason: 'fake',
+    }))
+
+    // Legitimate request succeeds once; second immediate request hits per-connection 2s rate limit.
+    b.ws.send(JSON.stringify({ type: 'request_fingerprint', requestId: 'req-ok', targetMemberId: created.memberId, maxSeconds: 15 }))
+    expect(await a.nextMessage()).toMatchObject({ type: 'fingerprint_request', requestId: 'req-ok' })
+
+    b.ws.send(JSON.stringify({ type: 'request_fingerprint', requestId: 'req-fast', targetMemberId: created.memberId, maxSeconds: 15 }))
+    expect(await b.nextMessage()).toMatchObject({ type: 'fingerprint_response', requestId: 'req-fast', ok: false, reason: 'rate-limited' })
+
+    // First response forwards; duplicate replay for the same requestId is dropped.
+    a.ws.send(JSON.stringify({ type: 'fingerprint_response', requestId: 'req-ok', toMemberId: joined.memberId, ok: false, reason: 'first' }))
+    expect(await b.nextMessage()).toMatchObject({ type: 'fingerprint_response', requestId: 'req-ok', ok: false, reason: 'first' })
+    a.ws.send(JSON.stringify({ type: 'fingerprint_response', requestId: 'req-ok', toMemberId: joined.memberId, ok: false, reason: 'replay' }))
+
+    // Request that expires after 15s TTL must not forward.
+    now += 2_000
+    b.ws.send(JSON.stringify({ type: 'request_fingerprint', requestId: 'req-expired', targetMemberId: created.memberId, maxSeconds: 15 }))
+    expect(await a.nextMessage()).toMatchObject({ type: 'fingerprint_request', requestId: 'req-expired' })
+    now += 15_001
+    a.ws.send(JSON.stringify({ type: 'fingerprint_response', requestId: 'req-expired', toMemberId: joined.memberId, ok: false, reason: 'late' }))
+
+    // Verify no unsolicited/replayed/late responses leaked by sending a clock_ping sentinel.
+    b.ws.send(JSON.stringify({ type: 'clock_ping', seq: 99 }))
+    expect(await b.nextMessage()).toMatchObject({ type: 'clock_pong', seq: 99 })
+
+    a.ws.close()
+    b.ws.close()
   })
 })

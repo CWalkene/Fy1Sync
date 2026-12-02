@@ -132,6 +132,7 @@ describe('relay HTTP endpoints', () => {
     expect(http.server.requestTimeout).toBe(15_000)
     expect(http.server.keepAliveTimeout).toBe(5_000)
     expect(http.server.maxHeadersCount).toBe(64)
+    expect(http.server.maxConnections).toBe(256)
   })
 
   it('caches logos asynchronously with ETag/304 support and invalidates on update', async () => {
@@ -147,5 +148,26 @@ describe('relay HTTP endpoints', () => {
     const afterInvalidate = await localRequest(port, '/v1/cs2/logos/team2')
     expect(afterInvalidate.status).toBe(200)
     expect(afterInvalidate.body).toEqual(png)
+  })
+
+  it('serves wrong ?v= mismatches from fresh cache without disk bypass and negative-caches 404s briefly', async () => {
+    await mkdir(join(root, 'events', 'logos'), { recursive: true })
+    const logoPath = join(root, 'events', 'logos', 'team3.png')
+    await writeFile(logoPath, png)
+
+    // Populate positive cache, then remove the file on disk to prove subsequent requests stay in cache.
+    expect((await localRequest(port, '/v1/cs2/logos/team3')).status).toBe(200)
+    await rm(logoPath)
+
+    // Wrong ?v= hash within TTL must return 404 without evicting or re-reading the cached entry.
+    expect((await localRequest(port, '/v1/cs2/logos/team3?v=' + '0'.repeat(64))).status).toBe(404)
+    expect((await localRequest(port, '/v1/cs2/logos/team3')).status).toBe(200)
+
+    // Missing logo populates short-TTL negative cache; creating the file stays 404 until TTL expires or invalidated.
+    expect((await localRequest(port, '/v1/cs2/logos/team4')).status).toBe(404)
+    await writeFile(join(root, 'events', 'logos', 'team4.png'), png)
+    expect((await localRequest(port, '/v1/cs2/logos/team4')).status).toBe(404)
+    now += 5_001
+    expect((await localRequest(port, '/v1/cs2/logos/team4')).status).toBe(200)
   })
 })

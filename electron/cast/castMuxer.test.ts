@@ -40,11 +40,36 @@ describe('buildCastFfmpegArgs', () => {
     expect(firstInputIdx).toBeGreaterThan(-1)
     expect(offsetIdx).toBeGreaterThan(firstInputIdx)
     expect(secondInputIdx).toBeGreaterThan(offsetIdx)
+    // -thread_queue_size must appear before each -i input and not in output option positions.
+    const tqsIndices = args.map((arg, idx) => (arg === '-thread_queue_size' ? idx : -1)).filter(idx => idx >= 0)
+    expect(tqsIndices).toHaveLength(2)
+    expect(tqsIndices[0]!).toBeLessThan(firstInputIdx)
+    expect(tqsIndices[1]!).toBeGreaterThan(firstInputIdx)
+    expect(tqsIndices[1]!).toBeLessThan(secondInputIdx)
     expect(args[offsetIdx + 1]).toBe('0.750000')
     expect(args).toContain('-bsf:v')
     expect(args).toContain('h264_mp4toannexb')
     expect(args.at(-1)).toBe('/tmp/cast/run1/raw_0.m3u8')
     expect(args).not.toContain('-ss')
+  })
+
+  it('escapes % characters in -hls_segment_filename directory path without altering raw playlist path', () => {
+    const args = buildCastFfmpegArgs({
+      videoContainer: 'mpegts',
+      audioContainer: 'mpegts',
+      videoCodec: 'h264',
+      audioItsoffsetSeconds: 0,
+      outputContainer: 'mpegts',
+      outputDir: '/tmp/100%user/cast',
+      runId: 1,
+      enableFmp4Stream: true,
+    })
+    const segIdx = args.indexOf('-hls_segment_filename')
+    expect(segIdx).toBeGreaterThan(-1)
+    expect(args[segIdx + 1]).toBe('/tmp/100%%user/cast/segment_1_%09d.ts')
+    expect(args[segIdx + 2]).toBe('/tmp/100%user/cast/raw_1.m3u8')
+    // Single-input mode places -thread_queue_size once before pipe:0 and never in output args.
+    expect(args.filter(arg => arg === '-thread_queue_size')).toHaveLength(1)
   })
 
   it.runIf(process.platform === 'win32')('normalizes Windows output path separators for FFmpeg', () => {

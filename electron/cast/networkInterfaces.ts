@@ -117,11 +117,6 @@ export function isAllowedCastClient(
   const bound = normalizeIpv4(boundAddress)
   if (!remote || !bound) return false
   if (bound === '127.0.0.1') return remote === '127.0.0.1'
-  if (isExcludedRangeIpv4(remote) || !isPrivateLanIpv4(remote)) return false
-  const remoteInt = parseIpv4(remote)
-  const boundInt = parseIpv4(bound)
-  const maskInt = parseIpv4(netmask)
-  if (remoteInt === null || boundInt === null || maskInt === null) return false
-  if (((remoteInt & maskInt) >>> 0) === ((boundInt & maskInt) >>> 0)) return true
-  return isPrivateLanIpv4(remote)
+  if (parseIpv4(netmask) === null) return false
+  return !isExcludedRangeIpv4(remote) && isPrivateLanIpv4(remote)
 }

@@ -22,6 +22,8 @@ export interface SsdpDiscoverOptions {
 
 const SSDP_MULTICAST = '239.255.255.250'
 const SSDP_PORT = 1900
+const MAX_SSDP_HITS_TOTAL = 64
+const MAX_SSDP_HITS_PER_IP = 4
 const SEARCH_TARGETS = [
   'urn:schemas-upnp-org:service:AVTransport:1',
   'urn:schemas-upnp-org:device:MediaRenderer:1',
@@ -105,6 +107,7 @@ async function discoverSsdpOnInterface(
 ): Promise<SsdpDiscoveryHit[]> {
   if (signal?.aborted) return []
   const hits = new Map<string, SsdpDiscoveryHit>()
+  const hitsPerIp = new Map<string, number>()
 
   return await new Promise<SsdpDiscoveryHit[]>((resolve, reject) => {
     const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true })
@@ -132,9 +135,13 @@ async function discoverSsdpOnInterface(
     })
 
     socket.on('message', (msg, rinfo) => {
+      if (hits.size >= MAX_SSDP_HITS_TOTAL) return
       const hit = parseSsdpResponse(msg.toString('utf8'), rinfo.address, allowLoopback)
-      if (!hit) return
-      if (!hits.has(hit.location)) hits.set(hit.location, hit)
+      if (!hit || hits.has(hit.location)) return
+      const ipCount = hitsPerIp.get(hit.address) ?? 0
+      if (ipCount >= MAX_SSDP_HITS_PER_IP) return
+      hits.set(hit.location, hit)
+      hitsPerIp.set(hit.address, ipCount + 1)
     })
 
     const sendBurst = () => {
@@ -192,13 +199,19 @@ export async function discoverSsdpRenderers(options: SsdpDiscoverOptions): Promi
     uniqueAddresses.map(addr => discoverSsdpOnInterface(addr, timeoutMs, options.signal, allowLoopback)),
   )
   const merged = new Map<string, SsdpDiscoveryHit>()
+  const mergedPerIp = new Map<string, number>()
   let firstError: unknown
   let anySucceeded = false
   for (const item of settled) {
     if (item.status === 'fulfilled') {
       anySucceeded = true
       for (const hit of item.value) {
-        if (!merged.has(hit.location)) merged.set(hit.location, hit)
+        if (merged.size >= MAX_SSDP_HITS_TOTAL) break
+        if (merged.has(hit.location)) continue
+        const ipCount = mergedPerIp.get(hit.address) ?? 0
+        if (ipCount >= MAX_SSDP_HITS_PER_IP) continue
+        merged.set(hit.location, hit)
+        mergedPerIp.set(hit.address, ipCount + 1)
       }
     } else if (firstError === undefined) {
       firstError = item.reason

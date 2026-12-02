@@ -8,7 +8,6 @@ export const CAST_FIREWALL_REMOTE_SUBNETS = [
   '10.0.0.0/8',
   '172.16.0.0/12',
   '192.168.0.0/16',
-  '169.254.0.0/16',
 ] as const
 
 export interface CastFirewallStatus {
@@ -30,6 +29,7 @@ interface FirewallRuleRecord {
   protocol?: string | null
   localPort?: string | string[] | null
   remoteAddress?: string | string[] | null
+  profile?: string | string[] | null
   enabled?: string | boolean | null
   action?: string | null
   direction?: string | null
@@ -114,6 +114,7 @@ export function buildStatusQueryScript(): string {
     '    protocol = if ($port) { $port.Protocol } else { $null }',
     '    localPort = if ($port) { $port.LocalPort } else { $null }',
     '    remoteAddress = if ($addr) { @($addr.RemoteAddress) } else { @() }',
+    '    profile = [string]$r.Profile',
     '    enabled = [string]$r.Enabled',
     '    action = [string]$r.Action',
     '    direction = [string]$r.Direction',
@@ -136,7 +137,7 @@ export function buildElevatedAllowScript(execPath: string, options: { port?: num
     `$localPort = ${psSingleQuote(localPort)}`,
     `$remoteSubnets = @(${remoteList})`,
     'Remove-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue | Out-Null',
-    'New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Allow -Enabled True -Program $exe -Protocol TCP -LocalPort $localPort -RemoteAddress $remoteSubnets -Profile @(\'Private\', \'Public\') -Description \'Allow Fy1Sync LAN Cast (LAN TCP only)\' | Out-Null',
+    'New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Allow -Enabled True -Program $exe -Protocol TCP -LocalPort $localPort -RemoteAddress $remoteSubnets -Profile \'Private\' -Description \'Allow Fy1Sync LAN Cast (Private LAN TCP only)\' | Out-Null',
     'exit 0',
   ].join('\n')
 }
@@ -156,6 +157,24 @@ function normalizeList(value: string | string[] | null | undefined): string[] {
   return (Array.isArray(value) ? value : [value]).map(item => String(item).trim()).filter(Boolean)
 }
 
+function parsePortSpecEntry(entry: string): { start: number; end: number } | null {
+  const single = /^(\d+)$/.exec(entry)
+  if (single) {
+    const port = Number(single[1])
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null
+    return { start: port, end: port }
+  }
+  const range = /^(\d+)-(\d+)$/.exec(entry)
+  if (range) {
+    const start = Number(range[1])
+    const end = Number(range[2])
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end > 65535 || start > end) return null
+    if (start === 1 && end === 65535) return null
+    return { start, end }
+  }
+  return null
+}
+
 function isRestrictedLanRule(rule: FirewallRuleRecord, expectedPort?: number): boolean {
   const enabled = String(rule.enabled ?? '').toLowerCase()
   const action = String(rule.action ?? '').toLowerCase()
@@ -166,12 +185,33 @@ function isRestrictedLanRule(rule: FirewallRuleRecord, expectedPort?: number): b
   if (direction !== 'inbound') return false
   if (protocol !== 'tcp') return false
 
+  if (rule.profile !== undefined && rule.profile !== null) {
+    const profiles = normalizeList(rule.profile)
+      .flatMap(item => item.split(','))
+      .map(item => item.trim().toLowerCase())
+      .filter(Boolean)
+    if (profiles.length === 0 || profiles.some(p => p === 'public' || p === 'any')) return false
+  }
+
   const ports = normalizeList(rule.localPort)
-  if (ports.length === 0 || ports.some(p => p.toLowerCase() === 'any')) return false
-  if (expectedPort !== undefined && !ports.includes(String(expectedPort))) return false
+  if (ports.length === 0) return false
+  const parsedPorts: Array<{ start: number; end: number }> = []
+  for (const rawPort of ports) {
+    const parsed = parsePortSpecEntry(rawPort)
+    if (!parsed) return false
+    parsedPorts.push(parsed)
+  }
+  if (expectedPort !== undefined && !parsedPorts.some(range => expectedPort >= range.start && expectedPort <= range.end)) {
+    return false
+  }
 
   const remotes = normalizeList(rule.remoteAddress)
-  if (remotes.length === 0 || remotes.some(addr => addr.toLowerCase() === 'any' || addr === '0.0.0.0/0')) return false
+  if (remotes.length === 0 || remotes.some(addr => {
+    const lower = addr.toLowerCase()
+    return lower === 'any' || lower === '*' || lower === 'internet' || lower === '0.0.0.0/0' || lower === '::/0' || lower === '169.254.0.0/16'
+  })) {
+    return false
+  }
   return true
 }
 

@@ -10,6 +10,10 @@ export const RELAY_HEALTH_MAX_AGE_MS = 30 * 60_000
 const MAX_LOGO_CACHE_ENTRIES = 256
 const MAX_LOGO_CACHE_BYTES = 32 * 1_048_576
 const LOGO_CACHE_TTL_MS = 10_000
+const MAX_LOGO_NOT_FOUND_ENTRIES = 512
+const LOGO_NOT_FOUND_TTL_MS = 5_000
+const MAX_HTTP_CONNECTIONS = 256
+const CLOSE_DRAIN_TIMEOUT_MS = 5_000
 
 interface Representation { body: Buffer; etag: string }
 interface CachedLogo { logo: Logo; etag: string; cachedAt: number }
@@ -37,18 +41,46 @@ export class RelayHttp {
   private compressed: Representation | null = null
   private cooldownUntil: number | null = null
   private readonly logoCache = new Map<string, CachedLogo>()
+  private readonly logoNotFoundCache = new Map<string, number>()
+  private readonly logoInFlight = new Map<string, Promise<Logo | null>>()
   private logoCacheBytes = 0
+  private logoCacheGeneration = 0
   readonly server = createServer({ maxHeaderSize: RELAY_MAX_HEADER_BYTES, headersTimeout: 10_000,
     requestTimeout: 15_000, keepAliveTimeout: 5_000, connectionsCheckingInterval: 1_000 }, (request, response) => this.handle(request, response))
 
   constructor(private readonly dataDir: string, private readonly now: () => number = Date.now) {
     this.server.maxHeadersCount = 64
+    this.server.maxConnections = MAX_HTTP_CONNECTIONS
     this.server.setTimeout(15_000, socket => socket.destroy())
   }
 
   invalidateLogos(): void {
+    this.logoCacheGeneration++
     this.logoCache.clear()
+    this.logoNotFoundCache.clear()
+    this.logoInFlight.clear()
     this.logoCacheBytes = 0
+  }
+
+  private cacheNotFound(key: string, now: number): void {
+    this.logoNotFoundCache.delete(key)
+    while (this.logoNotFoundCache.size >= MAX_LOGO_NOT_FOUND_ENTRIES) {
+      const oldestKey = this.logoNotFoundCache.keys().next().value
+      if (oldestKey === undefined) break
+      this.logoNotFoundCache.delete(oldestKey)
+    }
+    this.logoNotFoundCache.set(key, now)
+  }
+
+  private loadLogoDeduped(key: string): Promise<Logo | null> {
+    let pending = this.logoInFlight.get(key)
+    if (!pending) {
+      pending = readTeamLogoAsync(this.dataDir, key).finally(() => {
+        if (this.logoInFlight.get(key) === pending) this.logoInFlight.delete(key)
+      })
+      this.logoInFlight.set(key, pending)
+    }
+    return pending
   }
 
   private cacheLogo(key: string, logo: Logo, now: number): CachedLogo {
@@ -83,22 +115,43 @@ export class RelayHttp {
       const requestedVersion = versions.length === 1 ? versions[0]!.toLowerCase() : null
       const now = this.now()
       let entry = this.logoCache.get(key)
-      const fresh = entry !== undefined && (requestedVersion ? entry.logo.sha256 === requestedVersion : now - entry.cachedAt < LOGO_CACHE_TTL_MS)
+      const fresh = entry !== undefined
+        && (now - entry.cachedAt < LOGO_CACHE_TTL_MS || (requestedVersion !== null && entry.logo.sha256 === requestedVersion))
       if (fresh && entry) {
         this.logoCache.delete(key)
         this.logoCache.set(key, entry)
       } else {
-        const logo = await readTeamLogoAsync(this.dataDir, key)
+        const missingAt = this.logoNotFoundCache.get(key)
+        if (missingAt !== undefined) {
+          if (now - missingAt < LOGO_NOT_FOUND_TTL_MS) {
+            this.logoNotFoundCache.delete(key)
+            this.logoNotFoundCache.set(key, missingAt)
+            json(response, 404, { error: 'not-found' }, head)
+            return
+          }
+          this.logoNotFoundCache.delete(key)
+        }
+        const generation = this.logoCacheGeneration
+        const logo = await this.loadLogoDeduped(key)
         if (response.destroyed || response.writableEnded) return
         if (!logo) {
-          if (entry) {
-            this.logoCacheBytes -= entry.logo.bytes.length
-            this.logoCache.delete(key)
+          if (generation === this.logoCacheGeneration) {
+            const stale = this.logoCache.get(key)
+            if (stale) {
+              this.logoCacheBytes -= stale.logo.bytes.length
+              this.logoCache.delete(key)
+            }
+            this.cacheNotFound(key, this.now())
           }
           json(response, 404, { error: 'not-found' }, head)
           return
         }
-        entry = this.cacheLogo(key, logo, now)
+        entry = generation === this.logoCacheGeneration
+          ? this.cacheLogo(key, logo, this.now())
+          : { logo, etag: `"${logo.sha256}"`, cachedAt: this.now() }
+        if (generation === this.logoCacheGeneration) {
+          this.logoNotFoundCache.delete(key)
+        }
       }
       if (requestedVersion && requestedVersion !== entry.logo.sha256) {
         json(response, 404, { error: 'not-found' }, head)
@@ -200,10 +253,18 @@ export class RelayHttp {
     return address.port
   }
 
-  async close(): Promise<void> {
+  async close(timeoutMs = CLOSE_DRAIN_TIMEOUT_MS): Promise<void> {
     if (!this.server.listening) return
     const closed = new Promise<void>((resolve, reject) => this.server.close(error => error ? reject(error) : resolve()))
     this.server.closeIdleConnections()
-    await closed
+    const timer = setTimeout(() => {
+      this.server.closeAllConnections()
+    }, timeoutMs)
+    timer.unref?.()
+    try {
+      await closed
+    } finally {
+      clearTimeout(timer)
+    }
   }
 }

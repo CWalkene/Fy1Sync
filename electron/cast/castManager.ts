@@ -84,6 +84,8 @@ export interface CastManagerOptions {
   driftDebounceMs?: number
   noClientWarningMs?: number
   firstSegmentTimeoutMs?: number
+  rebuildCooldownMs?: number
+  maxRebuildRetries?: number
 }
 
 const EMPTY_STATS: CastServerStats = {
@@ -105,6 +107,10 @@ const DEFAULT_DRIFT_THRESHOLD_S = 0.35
 const DEFAULT_DRIFT_DEBOUNCE_MS = 1_200
 const DEFAULT_NO_CLIENT_WARNING_MS = 10_000
 const DEFAULT_FIRST_SEGMENT_TIMEOUT_MS = 12_000
+const DEFAULT_REBUILD_COOLDOWN_MS = 1_000
+const MAX_REBUILD_BACKOFF_MS = 16_000
+const DEFAULT_MAX_REBUILD_RETRIES = 5
+const MAX_DLNA_FETCH_CONCURRENCY = 6
 const RETIRED_DIR_GRACE_MS = 12_000
 const MAX_CONSECUTIVE_STARTUP_ABORTS = 3
 
@@ -157,6 +163,8 @@ export class CastManager {
   private readonly driftDebounceMs: number
   private readonly noClientWarningMs: number
   private readonly firstSegmentTimeoutMs: number
+  private readonly rebuildCooldownMs: number
+  private readonly maxRebuildRetries: number
   private server: CastServer | null = null
   private muxer: CastMuxer | null = null
   private readonly startingMuxers = new Map<CastMuxer, () => Promise<void>>()
@@ -175,9 +183,12 @@ export class CastManager {
   private driftTimer: ReturnType<typeof setTimeout> | undefined
   private noClientTimer: ReturnType<typeof setTimeout> | undefined
   private queuedRebuildTimer: ReturnType<typeof setTimeout> | undefined
+  private snapshotRetryTimer: ReturnType<typeof setTimeout> | undefined
   private rebuildInFlight = false
   private pendingRebuildNotice: string | null = null
   private consecutiveStartupAborts = 0
+  private rebuildFailureCount = 0
+  private lastRebuildAttemptAt = 0
   private sessionSeq = 0
   private disposed = false
   private stateValue: CastState
@@ -188,6 +199,8 @@ export class CastManager {
     this.driftDebounceMs = options.driftDebounceMs ?? DEFAULT_DRIFT_DEBOUNCE_MS
     this.noClientWarningMs = options.noClientWarningMs ?? DEFAULT_NO_CLIENT_WARNING_MS
     this.firstSegmentTimeoutMs = options.firstSegmentTimeoutMs ?? DEFAULT_FIRST_SEGMENT_TIMEOUT_MS
+    this.rebuildCooldownMs = options.rebuildCooldownMs ?? DEFAULT_REBUILD_COOLDOWN_MS
+    this.maxRebuildRetries = options.maxRebuildRetries ?? DEFAULT_MAX_REBUILD_RETRIES
 
     const interfaces = this.readInterfaces()
     this.stateValue = {
@@ -281,16 +294,21 @@ export class CastManager {
       })
       if (abort.signal.aborted || this.disposed) return this.state()
       const fetchFn = this.options.fetchDevice ?? fetchDlnaDevice
-      const settled = await Promise.allSettled(
-        hits.map(hit => fetchFn(hit.location, { signal: abort.signal, timeoutMs: 2_500 })),
-      )
-      if (abort.signal.aborted || this.disposed) return this.state()
       const devicesMap = new Map<string, DlnaDevice>()
-      for (const item of settled) {
-        if (item.status === 'fulfilled' && item.value) {
-          devicesMap.set(item.value.id, item.value)
+      let nextIndex = 0
+      const workerCount = Math.min(MAX_DLNA_FETCH_CONCURRENCY, hits.length)
+      await Promise.all(Array.from({ length: workerCount }, async () => {
+        while (nextIndex < hits.length && !abort.signal.aborted && !this.disposed) {
+          const hit = hits[nextIndex++]!
+          try {
+            const device = await fetchFn(hit.location, { signal: abort.signal, timeoutMs: 2_500 })
+            if (device) devicesMap.set(device.id, device)
+          } catch {
+            /* Ignore unreachable or malformed renderers. */
+          }
         }
-      }
+      }))
+      if (abort.signal.aborted || this.disposed) return this.state()
       const devices = [...devicesMap.values()].sort((a, b) => a.friendlyName.localeCompare(b.friendlyName))
       this.emit({ scanning: false, devices })
     } catch (error) {
@@ -364,6 +382,20 @@ export class CastManager {
         if (role === this.stateValue.audioRole && this.muxerAudioOrigin) {
           observeOriginSnapshot(this.muxerAudioOrigin, snap)
         }
+        if (
+          this.stateValue.phase === 'rebuilding'
+          && !this.rebuildInFlight
+          && this.server
+          && this.snapshotRetryTimer === undefined
+          && this.queuedRebuildTimer === undefined
+        ) {
+          const { videoRole, audioRole } = this.stateValue
+          const vSnap = this.options.bufferSource.snapshot(videoRole)
+          const aSnap = videoRole === audioRole ? vSnap : this.options.bufferSource.snapshot(audioRole)
+          if (vSnap && vSnap.segments.length > 0 && aSnap && aSnap.segments.length > 0) {
+            this.scheduleBackoffRebuild(seq, '缓冲已就绪，正在重试对齐投屏…')
+          }
+        }
       })
 
       const launch = () => this.launchMuxer(input.videoRole, input.audioRole, this.latestAnchors, seq, false, format)
@@ -420,12 +452,12 @@ export class CastManager {
           this.refreshSyncStatus()
         },
       })
-      this.server = server
       await server.start()
       if (seq !== this.sessionSeq || this.disposed) {
-        await server.close()
+        await server.close().catch(() => {})
         return this.state()
       }
+      this.server = server
 
       const outContainer = muxer.outputSnapshot()?.outputContainer ?? compatibility.recommendedOutput
       const endpoints = server.endpoints(outContainer === 'mpegts' && compatibility.supportsTsOutput)
@@ -503,9 +535,20 @@ export class CastManager {
     if (phase === 'rebuilding') {
       if (this.rebuildInFlight) {
         this.pendingRebuildNotice = '新锚点已就绪，正在重建对齐流…'
-      } else {
-        void this.rebuildMuxer('新锚点已就绪，正在重建对齐流…')
+        return
       }
+      if (this.rebuildFailureCount >= this.maxRebuildRetries) {
+        this.enterRebuildError('投屏流多次重建失败，请检查片源后重新开启投屏')
+        return
+      }
+      if (Date.now() - this.lastRebuildAttemptAt < this.rebuildCooldownMs) {
+        return
+      }
+      if (this.snapshotRetryTimer !== undefined) {
+        clearTimeout(this.snapshotRetryTimer)
+        this.snapshotRetryTimer = undefined
+      }
+      void this.rebuildMuxer('新锚点已就绪，正在重建对齐流…')
       return
     }
     if (phase !== 'active' || !this.activePlan || videoRole === audioRole) return
@@ -761,14 +804,77 @@ export class CastManager {
     await this.rebuildMuxer(label)
   }
 
+  private scheduleBackoffRebuild(seq: number, notice: string): void {
+    if (this.rebuildFailureCount >= this.maxRebuildRetries) {
+      this.enterRebuildError('投屏流多次重建失败，请检查片源后重新开启投屏')
+      return
+    }
+    const targetDelayMs = this.rebuildFailureCount === 0
+      ? 0
+      : Math.min(MAX_REBUILD_BACKOFF_MS, this.rebuildCooldownMs * (2 ** (this.rebuildFailureCount - 1)))
+    const elapsedMs = Date.now() - this.lastRebuildAttemptAt
+    const waitMs = Math.max(0, targetDelayMs - elapsedMs)
+    this.snapshotRetryTimer = setTimeout(() => {
+      this.snapshotRetryTimer = undefined
+      if (seq !== this.sessionSeq || this.disposed || !this.server) return
+      if (this.stateValue.phase !== 'rebuilding' || this.rebuildInFlight) return
+      void this.rebuildMuxer(notice)
+    }, waitMs)
+  }
+
+  private enterRebuildError(message: string): void {
+    if (this.disposed) return
+    this.sessionSeq += 1
+    if (this.driftTimer !== undefined) { clearTimeout(this.driftTimer); this.driftTimer = undefined }
+    if (this.noClientTimer !== undefined) { clearTimeout(this.noClientTimer); this.noClientTimer = undefined }
+    if (this.queuedRebuildTimer !== undefined) { clearTimeout(this.queuedRebuildTimer); this.queuedRebuildTimer = undefined }
+    if (this.snapshotRetryTimer !== undefined) { clearTimeout(this.snapshotRetryTimer); this.snapshotRetryTimer = undefined }
+    this.unsubscribeBufferSnapshots?.()
+    this.unsubscribeBufferSnapshots = undefined
+    const muxer = this.muxer
+    const server = this.server
+    this.muxer = null
+    this.server = null
+    this.activePlan = null
+    this.muxerVideoOrigin = null
+    this.muxerAudioOrigin = null
+    this.latestClientTelemetry = null
+    this.rebuildInFlight = false
+    this.pendingRebuildNotice = null
+    this.consecutiveStartupAborts = 0
+    this.rebuildFailureCount = 0
+    this.lastRebuildAttemptAt = 0
+    this.emit({
+      phase: 'error',
+      activeDevice: null,
+      endpoints: null,
+      stats: { ...EMPTY_STATS },
+      syncStatus: { ...EMPTY_SYNC },
+      noClientWarning: false,
+      notice: null,
+      error: message,
+    })
+    void Promise.all([
+      ...[...this.startingMuxers.values()].map(stop => stop()),
+      muxer && this.stopAndRemoveMuxer(muxer),
+      this.cleanupRetiredDirectories(),
+      server?.close().catch(() => {}),
+    ])
+  }
+
   private async rebuildMuxer(notice: string): Promise<void> {
     if (this.disposed || !this.server) return
     if (this.rebuildInFlight) {
       this.pendingRebuildNotice = notice
       return
     }
+    if (this.snapshotRetryTimer !== undefined) {
+      clearTimeout(this.snapshotRetryTimer)
+      this.snapshotRetryTimer = undefined
+    }
     const seq = this.sessionSeq
     this.rebuildInFlight = true
+    this.lastRebuildAttemptAt = Date.now()
     this.emit({ phase: 'rebuilding', notice })
 
     const oldMuxer = this.muxer
@@ -815,6 +921,7 @@ export class CastManager {
       this.muxerVideoOrigin = videoOrigin
       this.muxerAudioOrigin = audioOrigin
       this.consecutiveStartupAborts = 0
+      this.rebuildFailureCount = 0
       if (startupRebuildReason) {
         this.pendingRebuildNotice = rebuildLabelForReason(startupRebuildReason)
       }
@@ -836,14 +943,19 @@ export class CastManager {
       }
     } catch (error) {
       if (seq === this.sessionSeq && !this.disposed) {
+        this.rebuildFailureCount += 1
         if (error instanceof StartupRebuildAbortError) {
           const label = rebuildLabelForReason(error.reason)
-          this.emit({ phase: 'rebuilding', notice: label })
-          if (this.consecutiveStartupAborts < MAX_CONSECUTIVE_STARTUP_ABORTS) {
+          if (this.consecutiveStartupAborts < MAX_CONSECUTIVE_STARTUP_ABORTS && this.rebuildFailureCount < this.maxRebuildRetries) {
             this.consecutiveStartupAborts += 1
+            this.emit({ phase: 'rebuilding', notice: label })
             this.pendingRebuildNotice = label
             delayQueuedRetryMs = 50
+          } else {
+            this.enterRebuildError('投屏流连续重建失败，请确认片源已稳定后重试投屏')
           }
+        } else if (this.rebuildFailureCount >= this.maxRebuildRetries) {
+          this.enterRebuildError(`投屏流重建失败（已达重试上限）：${error instanceof Error ? error.message : '重建失败'}`)
         } else {
           this.emit({
             phase: 'rebuilding',
@@ -972,6 +1084,7 @@ export class CastManager {
     if (this.driftTimer !== undefined) { clearTimeout(this.driftTimer); this.driftTimer = undefined }
     if (this.noClientTimer !== undefined) { clearTimeout(this.noClientTimer); this.noClientTimer = undefined }
     if (this.queuedRebuildTimer !== undefined) { clearTimeout(this.queuedRebuildTimer); this.queuedRebuildTimer = undefined }
+    if (this.snapshotRetryTimer !== undefined) { clearTimeout(this.snapshotRetryTimer); this.snapshotRetryTimer = undefined }
     this.unsubscribeBufferSnapshots?.()
     this.unsubscribeBufferSnapshots = undefined
     const device = this.stateValue.activeDevice
@@ -989,6 +1102,8 @@ export class CastManager {
     this.rebuildInFlight = false
     this.pendingRebuildNotice = null
     this.consecutiveStartupAborts = 0
+    this.rebuildFailureCount = 0
+    this.lastRebuildAttemptAt = 0
 
     await Promise.all([
       ...[...this.startingMuxers.values()].map(stop => stop()),

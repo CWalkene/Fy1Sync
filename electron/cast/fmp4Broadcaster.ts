@@ -340,7 +340,11 @@ export class Fmp4Broadcaster {
   private readonly maxPendingBytes: number
   private readonly maxGopBytes: number
   private readonly onDesync?: (reason: string) => void
-  private pending: Buffer = Buffer.alloc(0)
+  private chunks: Buffer[] = []
+  private pendingBytes = 0
+  private headIndex = 0
+  private headOffset = 0
+  private readonly headerScratch = Buffer.allocUnsafe(16)
   private resyncing = false
   private ftypBox: Buffer | null = null
   private initSegment: Buffer | null = null
@@ -407,25 +411,27 @@ export class Fmp4Broadcaster {
   /** Feed raw bytes arriving from FFmpeg stdout (`pipe:1`). */
   push(chunk: Buffer): void {
     if (this.closed || chunk.length === 0) return
-    this.pending = this.pending.length === 0 ? chunk : Buffer.concat([this.pending, chunk])
+    this.appendPending(chunk)
 
     if (this.resyncing) {
-      const boundary = this.findCleanBoxBoundary(this.pending, 0)
+      const flat = this.flattenPending()
+      const boundary = this.findCleanBoxBoundary(flat, 0)
       if (boundary < 0) {
         // Retain only the last 7 bytes in case a box header straddles chunk boundaries.
-        this.pending = this.pending.length > 7 ? Buffer.from(this.pending.subarray(this.pending.length - 7)) : this.pending
+        const tail = flat.length > 7 ? Buffer.from(flat.subarray(flat.length - 7)) : flat
+        this.resetPending(tail)
         return
       }
-      this.pending = Buffer.from(this.pending.subarray(boundary))
+      this.resetPending(Buffer.from(flat.subarray(boundary)))
       this.resyncing = false
     }
 
-    if (this.pending.length > this.maxPendingBytes) {
+    if (this.pendingBytes > this.maxPendingBytes) {
       this.handleFramingDesync(`pending buffer exceeded ${this.maxPendingBytes} bytes`)
       if (this.resyncing) return
     }
 
-    while (this.pending.length >= 8) {
+    while (this.pendingBytes >= 8) {
       const box = this.tryReadNextBox()
       if (!box) break
       this.handleBox(box)
@@ -441,8 +447,11 @@ export class Fmp4Broadcaster {
     if (this.initSegment) {
       try {
         subscriber.write(this.initSegment)
-        if (this.hasKeyframeInGop) {
-          for (const fragment of this.latestGop) subscriber.write(fragment)
+        if (this.hasKeyframeInGop && this.subscribers.has(subscriber)) {
+          for (const fragment of this.latestGop) {
+            if (!this.subscribers.has(subscriber)) break
+            subscriber.write(fragment)
+          }
         }
       } catch {
         this.subscribers.delete(subscriber)
@@ -457,13 +466,90 @@ export class Fmp4Broadcaster {
   close(): void {
     if (this.closed) return
     this.closed = true
-    this.pending = Buffer.alloc(0)
+    this.clearPending()
     this.pendingMoof = null
     this.wakeReadyWaiters()
-    for (const sub of this.subscribers) {
+    for (const sub of [...this.subscribers]) {
       try { sub.end() } catch {}
     }
     this.subscribers.clear()
+  }
+
+  private appendPending(chunk: Buffer): void {
+    this.chunks.push(chunk)
+    this.pendingBytes += chunk.length
+  }
+
+  private clearPending(): void {
+    this.chunks = []
+    this.pendingBytes = 0
+    this.headIndex = 0
+    this.headOffset = 0
+  }
+
+  private resetPending(buf: Buffer): void {
+    if (buf.length === 0) {
+      this.clearPending()
+      return
+    }
+    this.chunks = [buf]
+    this.pendingBytes = buf.length
+    this.headIndex = 0
+    this.headOffset = 0
+  }
+
+  private peekBytes(count: number, target: Buffer): void {
+    let remaining = count
+    let dstOffset = 0
+    let idx = this.headIndex
+    let srcOffset = this.headOffset
+    while (remaining > 0 && idx < this.chunks.length) {
+      const chunk = this.chunks[idx]!
+      const available = chunk.length - srcOffset
+      const take = Math.min(remaining, available)
+      chunk.copy(target, dstOffset, srcOffset, srcOffset + take)
+      dstOffset += take
+      remaining -= take
+      idx += 1
+      srcOffset = 0
+    }
+  }
+
+  private consumeBytes(count: number): Buffer {
+    const out = Buffer.allocUnsafe(count)
+    let remaining = count
+    let dstOffset = 0
+    while (remaining > 0 && this.headIndex < this.chunks.length) {
+      const head = this.chunks[this.headIndex]!
+      const available = head.length - this.headOffset
+      const take = Math.min(remaining, available)
+      head.copy(out, dstOffset, this.headOffset, this.headOffset + take)
+      dstOffset += take
+      remaining -= take
+      this.pendingBytes -= take
+      if (take === available) {
+        this.chunks[this.headIndex] = undefined as unknown as Buffer
+        this.headIndex += 1
+        this.headOffset = 0
+      } else {
+        this.headOffset += take
+      }
+    }
+    if (this.headIndex >= this.chunks.length) {
+      this.chunks = []
+      this.headIndex = 0
+    } else if (this.headIndex >= 64) {
+      this.chunks = this.chunks.slice(this.headIndex)
+      this.headIndex = 0
+    }
+    return out
+  }
+
+  private flattenPending(): Buffer {
+    if (this.pendingBytes === 0) return Buffer.alloc(0)
+    const out = Buffer.allocUnsafe(this.pendingBytes)
+    this.peekBytes(this.pendingBytes, out)
+    return out
   }
 
   /**
@@ -501,12 +587,14 @@ export class Fmp4Broadcaster {
     this.latestGop = []
     this.latestGopBytes = 0
     this.hasKeyframeInGop = false
-    const boundary = this.findCleanBoxBoundary(this.pending, 1)
+    const flat = this.flattenPending()
+    const boundary = this.findCleanBoxBoundary(flat, 1)
     if (boundary > 0) {
-      this.pending = Buffer.from(this.pending.subarray(boundary))
+      this.resetPending(Buffer.from(flat.subarray(boundary)))
       this.resyncing = false
     } else {
-      this.pending = this.pending.length > 7 ? Buffer.from(this.pending.subarray(this.pending.length - 7)) : Buffer.alloc(0)
+      const tail = flat.length > 7 ? Buffer.from(flat.subarray(flat.length - 7)) : Buffer.alloc(0)
+      this.resetPending(tail)
       this.resyncing = true
     }
     try {
@@ -517,26 +605,27 @@ export class Fmp4Broadcaster {
   }
 
   private tryReadNextBox(): ParsedBox | null {
-    if (this.pending.length < 8) return null
-    if (!isPrintableFourCC(this.pending, 4)) {
+    if (this.pendingBytes < 8) return null
+    this.peekBytes(8, this.headerScratch)
+    if (!isPrintableFourCC(this.headerScratch, 4)) {
       this.handleFramingDesync('non-printable top-level box fourcc')
       return null
     }
-    let size = this.pending.readUInt32BE(0)
-    const type = readFourCC(this.pending, 4)
+    let size = this.headerScratch.readUInt32BE(0)
+    const type = readFourCC(this.headerScratch, 4)
     let headerSize = 8
     if (size === 1) {
-      if (this.pending.length < 16) return null
-      size = Number(this.pending.readBigUInt64BE(8))
+      if (this.pendingBytes < 16) return null
+      this.peekBytes(16, this.headerScratch)
+      size = Number(this.headerScratch.readBigUInt64BE(8))
       headerSize = 16
     }
     if (size < headerSize || size > this.maxPendingBytes || !TOP_LEVEL_BOX_TYPES.has(type)) {
       this.handleFramingDesync(`invalid box header type=${type} size=${size}`)
       return null
     }
-    if (this.pending.length < size) return null
-    const data = Buffer.from(this.pending.subarray(0, size))
-    this.pending = this.pending.subarray(size)
+    if (this.pendingBytes < size) return null
+    const data = this.consumeBytes(size)
     return { type, data }
   }
 
@@ -551,7 +640,7 @@ export class Fmp4Broadcaster {
       this.videoTrackId = info.videoTrackId
       this.videoTimescale = info.videoTimescale
       this.initSegment = this.ftypBox ? Buffer.concat([this.ftypBox, box.data]) : box.data
-      for (const sub of this.subscribers) {
+      for (const sub of [...this.subscribers]) {
         try { sub.write(this.initSegment) } catch {}
       }
       return
@@ -602,7 +691,7 @@ export class Fmp4Broadcaster {
       }
 
       if (this.ready) this.wakeReadyWaiters()
-      for (const sub of this.subscribers) {
+      for (const sub of [...this.subscribers]) {
         try { sub.write(fragment) } catch {}
       }
     }

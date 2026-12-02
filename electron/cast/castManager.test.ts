@@ -1015,4 +1015,137 @@ describe('CastManager lifecycle', () => {
       await manager.dispose()
     }
   })
+
+  it('bounds DLNA fetch concurrency during scanDevices and enforces rebuild retry backoff + error cap', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'fy1-cast-pool-retry-'))
+    dirs.push(root)
+
+    let activeFetches = 0
+    let peakFetches = 0
+    const hits = Array.from({ length: 12 }, (_, idx) => rendererHit(`192.168.1.${50 + idx}`))
+
+    let currentSnap: BufferRoleSnapshot | null = {
+      role: 'official',
+      generation: 'gen-1',
+      directory: root,
+      nextSequence: 1,
+      removedDiscontinuities: 0,
+      segments: [{ sequence: 0, uri: 's0.ts', duration: 2 }],
+    }
+    const snapListeners = new Set<(role: 'official' | 'commentary', snap: BufferRoleSnapshot | null) => void>()
+    const bufferSource: CastBufferSource = {
+      snapshot: () => currentSnap,
+      subscribeSnapshots: fn => { snapListeners.add(fn); return () => snapListeners.delete(fn) },
+    }
+
+    let muxerStarts = 0
+    let triggerRebuild: (() => void) | undefined
+    const manager = new CastManager({
+      ...localOptions(root),
+      bufferSource,
+      rebuildCooldownMs: 200,
+      maxRebuildRetries: 2,
+      discoverSsdp: async () => hits,
+      fetchDevice: async url => {
+        activeFetches += 1
+        peakFetches = Math.max(peakFetches, activeFetches)
+        await new Promise(resolve => setTimeout(resolve, 15))
+        activeFetches -= 1
+        return {
+          id: `id:${url}`,
+          friendlyName: url,
+          address: new URL(url).hostname,
+          location: url,
+          avTransportControlUrl: url,
+        }
+      },
+      createServer: () => {
+        const ep = {
+          baseUrl: 'http://127.0.0.1:45003/cast/test',
+          hlsUrl: 'http://127.0.0.1:45003/cast/test/index.m3u8',
+          tsUrl: 'http://127.0.0.1:45003/cast/test/live.ts',
+          mp4Url: 'http://127.0.0.1:45003/cast/test/live.mp4',
+          watchUrl: 'http://127.0.0.1:45003/cast/test/watch',
+          bindAddress: '127.0.0.1',
+          port: 45003,
+        }
+        return {
+          start: async () => ep,
+          endpoints: () => ep,
+          notifyReload: () => {},
+          close: async () => {},
+        } as never
+      },
+      createMuxer: opts => {
+        const id = ++muxerStarts
+        const compat = {
+          videoCodec: 'h264',
+          audioCodec: 'aac',
+          videoContainer: 'mpegts' as const,
+          audioContainer: 'mpegts' as const,
+          supportsTsOutput: true,
+          supportsFmp4Output: true,
+          recommendedOutput: 'mpegts' as const,
+        }
+        const out = {
+          muxId: `mux-${id}`,
+          directory: path.join(root, `mux-${id}`),
+          outputContainer: 'mpegts' as const,
+          compatibility: compat,
+          playlistPath: path.join(root, 'index.m3u8'),
+          segments: [{ sequence: 0, uri: 's0.ts', duration: 2, filePath: path.join(root, 's0.ts') }],
+          nextSequence: 1,
+          removedDiscontinuities: 0,
+          totalEmittedDurationSeconds: 2,
+          lastSegmentEndPdtMs: null,
+        }
+        return {
+          muxId: out.muxId,
+          directory: out.directory,
+          start: async () => {
+            if (id === 1) {
+              triggerRebuild = () => opts.onRebuildNeeded?.('muxer-exited')
+              opts.onOutput?.(out)
+              return compat
+            }
+            throw new Error('simulated muxer failure')
+          },
+          outputSnapshot: () => out,
+          stop: async () => {},
+        } as unknown as CastMuxer
+      },
+    })
+
+    try {
+      const scanState = await manager.scanDevices('127.0.0.1')
+      expect(scanState.devices).toHaveLength(12)
+      expect(peakFetches).toBeLessThanOrEqual(6)
+
+      expect((await manager.start(singleSource)).phase).toBe('active')
+      expect(muxerStarts).toBe(1)
+
+      // Enter rebuilding with empty buffer -> stays in rebuilding, then snapshot readiness triggers retry #1 (fails)
+      currentSnap = { ...currentSnap!, segments: [] }
+      triggerRebuild?.()
+      await vi.waitFor(() => expect(manager.state().phase).toBe('rebuilding'))
+      expect(muxerStarts).toBe(1)
+
+      currentSnap = { ...currentSnap!, segments: [{ sequence: 1, uri: 's1.ts', duration: 2 }] }
+      for (const listener of snapListeners) listener('official', currentSnap)
+      await vi.waitFor(() => expect(muxerStarts).toBe(2), { timeout: 1000, interval: 10 })
+      await vi.waitFor(() => expect(manager.state().notice).toContain('simulated muxer failure'), { timeout: 1000, interval: 10 })
+      expect(manager.state().phase).toBe('rebuilding')
+
+      // Immediate reportAnchor within cooldown does not trigger retry #2; after cooldown it hits maxRebuildRetries -> error
+      manager.reportAnchor({ official: { generation: 'gen-1', sequence: 1, inSegmentOffset: 0, cc: 0 } })
+      expect(muxerStarts).toBe(2)
+
+      await new Promise(resolve => setTimeout(resolve, 220))
+      manager.reportAnchor({ official: { generation: 'gen-1', sequence: 1, inSegmentOffset: 0, cc: 0 } })
+      await vi.waitFor(() => expect(manager.state().phase).toBe('error'), { timeout: 1000, interval: 10 })
+      expect(muxerStarts).toBe(3)
+    } finally {
+      await manager.dispose()
+    }
+  })
 })

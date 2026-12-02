@@ -325,4 +325,107 @@ describe('CastServer security and endpoints', () => {
     })
     await expect(server.start()).rejects.toThrow(/0\.0\.0\.0/)
   })
+
+  it('streams >4 MiB initial GOP on /live.mp4 with async backpressure, caps per-IP streams, and avoids recentClientSeen resurrection on /watch disconnect', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'fy1-cast-mp4-gop-'))
+    dirs.push(dir)
+    const playlistPath = path.join(dir, 'index.m3u8')
+    await writeFile(playlistPath, '#EXTM3U\n#EXT-X-VERSION:3\n')
+
+    const bigInit = Buffer.alloc(1024, 0x11)
+    const bigFrag = Buffer.alloc(1024 * 1024, 0x22)
+    let activeSubscribers = 0
+    const fakeFmp4 = {
+      mimeType: 'video/mp4; codecs="avc1.64002a, mp4a.40.2"',
+      waitUntilReady: async () => true,
+      subscribe: (sub: { write: (c: Buffer) => void; end: () => void }) => {
+        activeSubscribers += 1
+        let unsubbed = false
+        // Replay 5 MiB synchronously (> 4 MiB live buffer cap) then end cleanly.
+        sub.write(bigInit)
+        for (let i = 0; i < 5; i++) sub.write(bigFrag)
+        sub.end()
+        return () => {
+          if (!unsubbed) {
+            unsubbed = true
+            activeSubscribers -= 1
+          }
+        }
+      },
+    }
+
+    const holdSubs = new Set<{ write: (c: Buffer) => void; end: () => void }>()
+    let holdMode = false
+    const fakeMuxer = {
+      fmp4: {
+        mimeType: fakeFmp4.mimeType,
+        waitUntilReady: async () => true,
+        subscribe: (sub: { write: (c: Buffer) => void; end: () => void }) => {
+          if (!holdMode) return fakeFmp4.subscribe(sub)
+          holdSubs.add(sub)
+          sub.write(Buffer.from('INIT'))
+          return () => { holdSubs.delete(sub) }
+        },
+      },
+      outputSnapshot: () => ({
+        muxId: 'm-gop',
+        directory: dir,
+        outputContainer: 'mpegts' as const,
+        compatibility: {
+          videoCodec: 'h264',
+          audioCodec: 'aac',
+          videoContainer: 'mpegts' as const,
+          audioContainer: 'mpegts' as const,
+          supportsTsOutput: true,
+          supportsFmp4Output: true,
+          recommendedOutput: 'mpegts' as const,
+        },
+        playlistPath,
+        segments: [],
+        nextSequence: 0,
+        removedDiscontinuities: 0,
+        totalEmittedDurationSeconds: 0,
+        lastSegmentEndPdtMs: null,
+      }),
+    } as unknown as CastMuxer
+
+    const server = new CastServer({
+      bindAddress: '127.0.0.1',
+      netmask: '255.0.0.0',
+      maxStreamsPerClient: 1,
+      getMuxer: () => fakeMuxer,
+    })
+    servers.push(server)
+    const ep = await server.start()
+
+    // Large (>4 MiB) initial GOP must complete cleanly and unsubscribe without leak.
+    const gopRes = await fetch(ep.mp4Url)
+    expect(gopRes.status).toBe(200)
+    const received = Buffer.from(await gopRes.arrayBuffer())
+    expect(received.byteLength).toBe(bigInit.byteLength + 5 * bigFrag.byteLength)
+    expect(activeSubscribers).toBe(0)
+
+    // Hold SSE + /live.mp4 stream; second /live.mp4 from same IP must hit per-IP stream cap (503 busy).
+    holdMode = true
+    const sseAbort = new AbortController()
+    const sseRes = await fetch(`${ep.baseUrl}/events`, { signal: sseAbort.signal })
+    expect(sseRes.status).toBe(200)
+
+    const streamAbort = new AbortController()
+    const streamRes = await fetch(ep.mp4Url, { signal: streamAbort.signal })
+    expect(streamRes.status).toBe(200)
+
+    const excessStream = await fetch(ep.mp4Url)
+    expect(excessStream.status).toBe(503)
+    expect(excessStream.headers.get('x-cast-status')).toBe('busy')
+
+    // Closing SSE first and then disconnecting the /live.mp4 stream must NOT resurrect recentClientSeen.
+    sseAbort.abort()
+    await sseRes.body?.cancel().catch(() => {})
+    await new Promise(resolve => setTimeout(resolve, 40))
+    streamAbort.abort()
+    await streamRes.body?.cancel().catch(() => {})
+    await new Promise(resolve => setTimeout(resolve, 40))
+    expect(server.stats.activeClients).toBe(0)
+  })
 })

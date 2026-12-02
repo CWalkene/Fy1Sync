@@ -42,6 +42,9 @@ describe('windowsFirewall', () => {
     expect(allowScript).toContain('-Protocol TCP')
     expect(allowScript).toContain("-LocalPort $localPort")
     expect(allowScript).toContain("'54321'")
+    expect(allowScript).toContain("-Profile 'Private'")
+    expect(allowScript).not.toContain("'Public'")
+    expect(allowScript).not.toContain('169.254.0.0/16')
     for (const subnet of CAST_FIREWALL_REMOTE_SUBNETS) {
       expect(allowScript).toContain(`'${subnet}'`)
     }
@@ -111,6 +114,28 @@ describe('windowsFirewall', () => {
       run: legacyRun,
     })
     expect(legacyStatus).toEqual({ supported: true, ruleExists: true, programMatches: false })
+
+    // Port range matching (start-end), rejecting out-of-range, full 1-65535 range, Public profile, and 169.254/16
+    const rangeRuleRun = (overrides: Record<string, unknown> = {}) => vi.fn(async () => ({
+      code: 0,
+      stdout: JSON.stringify([{
+        program: targetExe,
+        protocol: 'TCP',
+        localPort: '49152-65535',
+        remoteAddress: [...CAST_FIREWALL_REMOTE_SUBNETS],
+        profile: 'Private',
+        enabled: 'True',
+        action: 'Allow',
+        direction: 'Inbound',
+        ...overrides,
+      }]),
+      stderr: '',
+    }))
+    expect((await getCastFirewallStatus({ platform: 'win32', execPath: targetExe, port: 54321, run: rangeRuleRun() })).programMatches).toBe(true)
+    expect((await getCastFirewallStatus({ platform: 'win32', execPath: targetExe, port: 8080, run: rangeRuleRun() })).programMatches).toBe(false)
+    expect((await getCastFirewallStatus({ platform: 'win32', execPath: targetExe, run: rangeRuleRun({ localPort: '1-65535' }) })).programMatches).toBe(false)
+    expect((await getCastFirewallStatus({ platform: 'win32', execPath: targetExe, run: rangeRuleRun({ profile: 'Private, Public' }) })).programMatches).toBe(false)
+    expect((await getCastFirewallStatus({ platform: 'win32', execPath: targetExe, run: rangeRuleRun({ remoteAddress: ['169.254.0.0/16'] }) })).programMatches).toBe(false)
   })
 
   it('runs elevated allow/remove via UTF-16LE -EncodedCommand RunAs, detects UAC 1223 cancel cleanly, and re-queries status', async () => {

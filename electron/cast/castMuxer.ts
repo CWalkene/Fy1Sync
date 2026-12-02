@@ -108,16 +108,23 @@ const RAW_MANIFEST_SEGMENTS = 1024
 const MAX_MANIFEST_BYTES = 4 * 1024 * 1024
 const PUBLISH_RETRY_MS = [10, 25, 50, 100] as const
 
+function inside(root: string, candidate: string): boolean {
+  const rel = path.relative(root, candidate)
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
+}
+
 export function buildCastFfmpegArgs(spec: CastFfmpegArgsSpec): string[] {
   const dual = spec.audioInput !== undefined
   if (dual && spec.audioInput !== 'pipe:3' && !/^\\\\\.\\pipe\\stream-syncer-[a-f0-9-]+$/.test(spec.audioInput!)) {
     throw new Error('invalid cast audio pipe')
   }
   const dir = process.platform === 'win32' ? spec.outputDir.replace(/\\/g, '/') : spec.outputDir
+  const escapedSegmentDir = dir.replace(/%/g, '%%')
   const args = [
     '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
     '-protocol_whitelist', 'pipe',
     '-analyzeduration', '2000000', '-probesize', '4194304',
+    '-thread_queue_size', '512',
     '-f', spec.videoContainer === 'fmp4' ? 'mov' : 'mpegts',
     '-i', 'pipe:0',
   ]
@@ -128,6 +135,7 @@ export function buildCastFfmpegArgs(spec: CastFfmpegArgsSpec): string[] {
     args.push(
       '-protocol_whitelist', spec.audioInput === 'pipe:3' ? 'pipe' : 'file',
       '-analyzeduration', '2000000', '-probesize', '4194304',
+      '-thread_queue_size', '512',
       '-f', spec.audioContainer === 'fmp4' ? 'mov' : 'mpegts',
       '-i', spec.audioInput!,
       '-map', '0:v:0', '-map', '1:a:0',
@@ -135,10 +143,7 @@ export function buildCastFfmpegArgs(spec: CastFfmpegArgsSpec): string[] {
   } else {
     args.push('-map', '0:v:0', '-map', '0:a:0?')
   }
-  args.push(
-    '-c', 'copy', '-sn', '-dn',
-    '-thread_queue_size', '512',
-  )
+  args.push('-c', 'copy', '-sn', '-dn')
   if (spec.outputContainer === 'mpegts' && spec.videoContainer === 'fmp4') {
     if (spec.videoCodec === 'h264') args.push('-bsf:v', 'h264_mp4toannexb')
     else if (spec.videoCodec === 'hevc') args.push('-bsf:v', 'hevc_mp4toannexb')
@@ -156,14 +161,13 @@ export function buildCastFfmpegArgs(spec: CastFfmpegArgsSpec): string[] {
     ...(fmp4Out
       ? ['-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', `init_${spec.runId}.mp4`]
       : ['-hls_segment_options', 'mpegts_flags=+resend_headers']),
-    '-hls_segment_filename', path.posix.join(dir, `segment_${spec.runId}_%09d.${fmp4Out ? 'm4s' : 'ts'}`),
+    '-hls_segment_filename', path.posix.join(escapedSegmentDir, `segment_${spec.runId}_%09d.${fmp4Out ? 'm4s' : 'ts'}`),
     path.posix.join(dir, `raw_${spec.runId}.m3u8`),
   )
   if (spec.enableFmp4Stream) {
     args.push(
       ...(dual ? ['-map', '0:v:0', '-map', '1:a:0'] : ['-map', '0:v:0', '-map', '0:a:0?']),
       '-c', 'copy', '-sn', '-dn',
-      '-thread_queue_size', '512',
       ...(spec.videoCodec === 'hevc' ? ['-tag:v', 'hvc1'] : []),
       ...(spec.audioContainer === 'mpegts' ? ['-bsf:a', 'aac_adtstoasc'] : []),
       '-f', 'mp4',
@@ -518,6 +522,13 @@ export class CastMuxer {
     if (this.stopped || this.rebuildEmitted) return
     this.rebuildEmitted = true
     this.abort.abort()
+    if (this.pollTimer !== undefined) {
+      clearTimeout(this.pollTimer)
+      this.pollTimer = undefined
+    }
+    try { this.child?.stdin?.end() } catch {}
+    const audioPipe = this.transportHandle?.audio ?? (this.child?.stdio?.[3] as Writable | undefined)
+    try { audioPipe?.end() } catch {}
     this.wakeSegmentWaiters()
     try {
       this.options.onRebuildNeeded?.(reason, detail)
@@ -594,13 +605,23 @@ export class CastMuxer {
       }
       try {
         if (segment.init && segment.init !== sentInit) {
-          const initBytes = await readFile(path.join(snapshot.directory, segment.init))
+          const initPath = path.resolve(snapshot.directory, segment.init)
+          if (!inside(snapshot.directory, initPath)) {
+            this.requestRebuild('pipe-error', `${role}: unsafe init segment URI`)
+            return
+          }
+          const initBytes = await readFile(initPath)
           await writeWithBackpressure(pipe, initBytes, this.abort.signal)
           sentInit = segment.init
         }
         // Short-lived readFile closes the OS file descriptor immediately before waiting on
         // FFmpeg pipe backpressure, preventing EBUSY during BufferManager eviction/cleanup.
-        const segBytes = await readFile(path.join(snapshot.directory, segment.uri))
+        const segPath = path.resolve(snapshot.directory, segment.uri)
+        if (!inside(snapshot.directory, segPath)) {
+          this.requestRebuild('pipe-error', `${role}: unsafe segment URI`)
+          return
+        }
+        const segBytes = await readFile(segPath)
         await writeWithBackpressure(pipe, segBytes, this.abort.signal)
       } catch (error) {
         if (this.abort.signal.aborted || this.stopped) return
@@ -617,10 +638,10 @@ export class CastMuxer {
   }
 
   private schedulePoll(): void {
-    if (this.stopped) return
+    if (this.stopped || this.rebuildEmitted) return
     this.pollTimer = setTimeout(() => {
       void this.refreshOutput().finally(() => {
-        if (!this.stopped) this.schedulePoll()
+        if (!this.stopped && !this.rebuildEmitted) this.schedulePoll()
       })
     }, this.pollIntervalMs)
   }
@@ -654,7 +675,9 @@ export class CastMuxer {
       const rawSeq = parsed.sequence + index
       if (rawSeq <= this.lastRawSequence) continue
       const segment = parsed.segments[index]!
-      const filePath = path.join(this.directory, segment.uri)
+      const filePath = path.resolve(this.directory, segment.uri)
+      if (!inside(this.directory, filePath)) continue
+      if (segment.init && !inside(this.directory, path.resolve(this.directory, segment.init))) continue
       try {
         const info = await stat(filePath)
         if (!info.isFile() || info.size === 0) continue
@@ -705,7 +728,11 @@ export class CastMuxer {
 
     const readyToDelete = this.discarded.filter(item => item.deleteAfter <= now)
     this.discarded = this.discarded.filter(item => item.deleteAfter > now)
-    await Promise.all(readyToDelete.map(item => rm(path.join(this.directory, item.uri), { force: true }).catch(() => {})))
+    await Promise.all(readyToDelete.map(item => {
+      const target = path.resolve(this.directory, item.uri)
+      if (!inside(this.directory, target)) return Promise.resolve()
+      return rm(target, { force: true }).catch(() => {})
+    }))
   }
 
   private async publishManifest(): Promise<void> {

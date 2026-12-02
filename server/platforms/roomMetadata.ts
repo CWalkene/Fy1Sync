@@ -6,12 +6,20 @@ import { parseDouyinInput } from '../../src/core/douyinInput'
 import { type ProxyConfig, hostAllowed } from '../config'
 import { safeFetch } from '../safeFetch'
 import { networkContext } from '../networkPolicy'
-import { MAX_PLATFORM_RESPONSE_BYTES, readPlatformText } from '../platformResponse'
+import { readPlatformText } from '../platformResponse'
 import { parseDouyuRoom, type ResolveDouyuRoom } from './douyuRoom'
 import { parseBilibiliRoom } from './bilibili'
 import { decodeHuyaHtmlEntities, parseHuyaJson, parseHuyaRoom } from './huya'
 import { parseTwitchChannel } from './twitch'
 import { parseYouTubeUrl } from './youtube'
+import {
+  collectYouTubeVideoNodes,
+  extractYouTubeScriptData,
+  findYouTubeSelectedTab,
+  isYouTubeLiveVideoNode,
+  YOUTUBE_VIDEO_ID,
+  ytText,
+} from './youtubePage'
 import { parseDouyinPage, parseDouyinWebResponse, asRecord, type DouyinRoomData } from './douyinPage'
 import type { PlatformKind } from './types'
 
@@ -116,12 +124,6 @@ function findRecord(root: unknown, name: string): Record<string, unknown> | null
   }
   return null
 }
-const ytText = (value: unknown): string => {
-  const row = asRecord(value)
-  return text(row.simpleText ?? row.content ?? (Array.isArray(row.runs) ? row.runs.map(item => text(asRecord(item).text)).join('') : ''))
-}
-
-const YOUTUBE_VIDEO_ID = /^[A-Za-z0-9_-]{11}$/
 const YOUTUBE_CHANNEL_ID = /^UC[A-Za-z0-9_-]{22}$/
 function youtubeVideoId(raw: string): string | null {
   try {
@@ -146,10 +148,10 @@ function youtubeChannelId(raw: string): string | null {
 }
 
 export function youtubeMetadata(html: string, url: string, now: number, requestedUrl?: string): Metadata {
-  const player = asRecord(youtubeData(html, 'ytInitialPlayerResponse'))
+  const player = asRecord(extractYouTubeScriptData(html, 'ytInitialPlayerResponse'))
   const details = asRecord(player.videoDetails), live = asRecord(asRecord(player.microformat).playerMicroformatRenderer)
   const broadcast = asRecord(live.liveBroadcastDetails)
-  const data = asRecord(youtubeData(html, 'ytInitialData'))
+  const data = asRecord(extractYouTubeScriptData(html, 'ytInitialData'))
   // Playback can require login while the public watch results still expose the
   // current broadcast. Never take identity or live status from recommendations.
   const watch = asRecord(data.contents).twoColumnWatchNextResults
@@ -191,77 +193,15 @@ export function youtubeMetadata(html: string, url: string, now: number, requeste
   if (requestedChannel && channel !== requestedChannel) return fail()
   const thumbnails = asRecord(metadata.avatar).thumbnails
   // A populated channel page alone cannot prove offline: require the selected streams tab.
-  const selected = findSelectedTab(data.contents)
+  const selected = findYouTubeSelectedTab(data.contents)
   const selectedUrl = text(asRecord(asRecord(asRecord(selected?.endpoint).commandMetadata).webCommandMetadata).url)
   if (!selected?.content || (selectedUrl && !selectedUrl.replace(/\/$/, '').endsWith('/streams'))) return fail()
-  const videos = youtubeVideos(selected.content)
-  const current = videos.find(video => /"style":"(?:BADGE_STYLE_TYPE_LIVE_NOW|LIVE)"|"badgeStyle":"THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE"/.test(JSON.stringify(video)))
+  const videos = collectYouTubeVideoNodes(selected.content, { budget: 20_000, onBudgetExceeded: fail })
+  const current = videos.find(isYouTubeLiveVideoNode)
   const video = current ?? videos[0]
   return { roomId: channel, url: `https://www.youtube.com/channel/${channel}/live`, nickname: text(metadata.title, 200),
     title: ytText(video?.title ?? asRecord(asRecord(video?.metadata).lockupMetadataViewModel).title), avatarUrl: imageUrl(Array.isArray(thumbnails) ? asRecord(thumbnails.at(-1)).url : null, 'youtube'), coverUrl: null,
     status: current ? 'live' : 'offline', lastStartedAt: null }
-}
-
-function youtubeVideos(root: unknown): Record<string, unknown>[] {
-  const stack: unknown[] = [root], videos: Record<string, unknown>[] = []
-  let budget = 20_000
-  while (stack.length && --budget > 0) {
-    const value = stack.pop()
-    if (!value || typeof value !== 'object') continue
-    const row = asRecord(value)
-    const video = row.videoRenderer ?? row.gridVideoRenderer ?? (asRecord(row.lockupViewModel).contentType === 'LOCKUP_CONTENT_TYPE_VIDEO' ? row.lockupViewModel : undefined)
-    if (video) videos.push(asRecord(video))
-    else stack.push(...Object.values(value).reverse())
-  }
-  if (stack.length) return fail()
-  return videos
-}
-function findSelectedTab(root: unknown): Record<string, unknown> | null {
-  const stack: unknown[] = [root]
-  let budget = 20_000
-  while (stack.length && --budget > 0) {
-    const value = stack.pop()
-    if (!value || typeof value !== 'object') continue
-    const tab = asRecord(asRecord(value).tabRenderer)
-    if (tab.selected === true) return tab
-    stack.push(...Object.values(value).reverse())
-  }
-  return null
-}
-
-/** Parse complete JSON assignments, without evaluating any surrounding JavaScript. */
-function youtubeData(html: string, variable: string): unknown {
-  if (Buffer.byteLength(html) > MAX_PLATFORM_RESPONSE_BYTES) return undefined
-  const assignment = new RegExp(`^(?:var\\s+)?${variable}\\s*=\\s*`)
-  for (const script of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi)) {
-    const body = script[1]!.trim()
-    const match = assignment.exec(body)
-    if (!match) continue
-    // YouTube appends DOM setup statements after player JSON in the same script.
-    // Scan one bounded JSON value without evaluating any trailing JavaScript.
-    const start = match[0].length, stack: string[] = []
-    let quoted = false, escaped = false
-    for (let index = start; index < body.length; index++) {
-      const char = body[index]!
-      if (quoted) {
-        if (escaped) escaped = false
-        else if (char === '\\') escaped = true
-        else if (char === '"') quoted = false
-      } else if (char === '"') quoted = true
-      else if (char === '{' || char === '[') {
-        stack.push(char === '{' ? '}' : ']')
-        if (stack.length > 128) return undefined
-      } else if (char === '}' || char === ']') {
-        if (stack.pop() !== char) return undefined
-        if (!stack.length) {
-          if (!/^\s*(?:;|$)/.test(body.slice(index + 1))) return undefined
-          try { return JSON.parse(body.slice(start, index + 1)) as unknown } catch { return undefined }
-        }
-      } else if (!stack.length && !/\s/.test(char)) return undefined
-    }
-    return undefined
-  }
-  return undefined
 }
 
 export function createRoomMetadataCollector(options: { proxy: ProxyConfig; userDataDir: string; resolveRoom: ResolveDouyuRoom; now?: () => number }): RoomMetadataCollector {

@@ -1,8 +1,16 @@
 import { metadataConfig } from '../config'
 import { FeatureApiError } from '../featureApiError'
 import { networkContext, type NetworkContext } from '../networkPolicy'
-import { MAX_PLATFORM_RESPONSE_BYTES, readPlatformText } from '../platformResponse'
+import { readPlatformText } from '../platformResponse'
 import { parseYouTubeUrl } from '../platforms/youtube'
+import {
+  collectYouTubeVideoNodes,
+  extractYouTubeScriptData,
+  findYouTubeSelectedTab,
+  isYouTubeLiveVideoNode,
+  YOUTUBE_VIDEO_ID,
+  ytText,
+} from '../platforms/youtubePage'
 import { PinnedDispatcherPool, safeFetch, type Resolver } from '../safeFetch'
 import { titleMatchesTeam } from './huyaOfficialMatch'
 import { object, readJson } from './metadataIo'
@@ -10,9 +18,6 @@ import { titleStage } from './streamTitles'
 import type { Cs2Team, ScheduleYouTubeResolveInput, ScheduleYouTubeResolveResult, YouTubeStageCandidate } from './types'
 
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/144.0.0.0 Safari/537.36'
-const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/
-const LIVE_BADGE_RE = /"style":"(?:BADGE_STYLE_TYPE_LIVE_NOW|LIVE)"|"badgeStyle":"THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE"/
-const UPCOMING_RE = /"upcomingEventData"|"style":"UPCOMING"|"badgeStyle":"THUMBNAIL_OVERLAY_BADGE_STYLE_UPCOMING"/
 const CACHE_TTL_MS = 30_000
 const MAX_CACHE_ENTRIES = 64
 
@@ -26,89 +31,19 @@ function cleanText(value: unknown, max = 500): string {
   return typeof value === 'string' ? value.replace(/[\x00-\x1f\x7f-\x9f]/g, '').trim().slice(0, max) : ''
 }
 
-function ytText(value: unknown): string {
-  const row = asRecord(value)
-  return cleanText(row.simpleText ?? row.content ?? (Array.isArray(row.runs) ? row.runs.map(item => cleanText(asRecord(item).text)).join('') : ''))
-}
-
-/** Parse one bounded JSON assignment from a YouTube HTML script without executing JavaScript. */
-function extractYouTubeInitialData(html: string): unknown {
-  if (Buffer.byteLength(html) > MAX_PLATFORM_RESPONSE_BYTES) return undefined
-  const assignment = /^(?:var\s+)?ytInitialData\s*=\s*/
-  for (const script of html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi)) {
-    const body = script[1]!.trim()
-    const match = assignment.exec(body)
-    if (!match) continue
-    const start = match[0].length
-    const stack: string[] = []
-    let quoted = false
-    let escaped = false
-    for (let index = start; index < body.length; index++) {
-      const char = body[index]!
-      if (quoted) {
-        if (escaped) escaped = false
-        else if (char === '\\') escaped = true
-        else if (char === '"') quoted = false
-      } else if (char === '"') quoted = true
-      else if (char === '{' || char === '[') {
-        stack.push(char === '{' ? '}' : ']')
-        if (stack.length > 128) return undefined
-      } else if (char === '}' || char === ']') {
-        if (stack.pop() !== char) return undefined
-        if (!stack.length) {
-          if (!/^\s*(?:;|$)/.test(body.slice(index + 1))) return undefined
-          try { return JSON.parse(body.slice(start, index + 1)) as unknown } catch { return undefined }
-        }
-      } else if (!stack.length && !/\s/.test(char)) return undefined
-    }
-    return undefined
-  }
-  return undefined
-}
-
-function findSelectedTab(root: unknown): Record<string, unknown> | null {
-  const stack: unknown[] = [root]
-  let budget = 20_000
-  while (stack.length && --budget > 0) {
-    const value = stack.pop()
-    if (!value || typeof value !== 'object') continue
-    const tab = asRecord(asRecord(value).tabRenderer)
-    if (tab.selected === true) return tab
-    stack.push(...Object.values(value).reverse())
-  }
-  return null
-}
-
-function collectVideoNodes(root: unknown): Record<string, unknown>[] {
-  const stack: unknown[] = [root]
-  const videos: Record<string, unknown>[] = []
-  let budget = 25_000
-  while (stack.length && --budget > 0) {
-    const value = stack.pop()
-    if (!value || typeof value !== 'object') continue
-    const row = asRecord(value)
-    const video = row.videoRenderer ?? row.gridVideoRenderer
-      ?? (asRecord(row.lockupViewModel).contentType === 'LOCKUP_CONTENT_TYPE_VIDEO' ? row.lockupViewModel : undefined)
-    if (video) videos.push(asRecord(video))
-    else stack.push(...Object.values(value).reverse())
-  }
-  return videos
-}
-
 /** Extract all currently live streams from a YouTube channel `/streams` HTML page. */
 export function parseYouTubeChannelLiveStreams(html: string): YouTubeStageCandidate[] {
-  const data = asRecord(extractYouTubeInitialData(html))
+  const data = asRecord(extractYouTubeScriptData(html, 'ytInitialData'))
   if (!data.contents) return []
-  const selected = findSelectedTab(data.contents)
+  const selected = findYouTubeSelectedTab(data.contents)
   const selectedUrl = cleanText(asRecord(asRecord(asRecord(selected?.endpoint).commandMetadata).webCommandMetadata).url)
   if (!selected?.content || (selectedUrl && !selectedUrl.replace(/\/$/, '').endsWith('/streams'))) return []
   const seen = new Set<string>()
   const result: YouTubeStageCandidate[] = []
-  for (const video of collectVideoNodes(selected.content)) {
+  for (const video of collectYouTubeVideoNodes(selected.content, { budget: 25_000 })) {
     const rawId = cleanText(video.videoId ?? video.contentId, 32)
-    if (!VIDEO_ID.test(rawId) || seen.has(rawId)) continue
-    const serialized = JSON.stringify(video)
-    if (!LIVE_BADGE_RE.test(serialized) || UPCOMING_RE.test(serialized)) continue
+    if (!YOUTUBE_VIDEO_ID.test(rawId) || seen.has(rawId)) continue
+    if (!isYouTubeLiveVideoNode(video)) continue
     const title = ytText(video.title ?? asRecord(asRecord(video.metadata).lockupMetadataViewModel).title)
     seen.add(rawId)
     result.push({
@@ -123,9 +58,11 @@ export function parseYouTubeChannelLiveStreams(html: string): YouTubeStageCandid
 
 function stageMatches(candidateStage: string | null, hint: string): boolean {
   if (!candidateStage) return false
-  if (candidateStage.toUpperCase() === hint.toUpperCase()) return true
-  if ((hint === 'A' || hint === '主舞台') && (candidateStage === 'A' || candidateStage === '主舞台')) return true
-  if ((hint === 'B' || hint === '副舞台') && (candidateStage === 'B' || candidateStage === '副舞台')) return true
+  const stage = candidateStage.trim().toUpperCase()
+  const target = hint.trim().toUpperCase()
+  if (stage === target) return true
+  if ((target === 'A' || target === '主舞台') && (stage === 'A' || stage === '主舞台')) return true
+  if ((target === 'B' || target === '副舞台') && (stage === 'B' || stage === '副舞台')) return true
   return false
 }
 
@@ -155,11 +92,26 @@ export function selectYouTubeStageForMatch(
   })
   const matchesOther = (title: string) => otherTeams.some(team => titleMatchesTeam(title, team))
 
+  const stageHint = input.stageHint?.trim() || null
+
   if (list.length === 1) {
     const only = list[0]!
     const own = matchesOwn(only.title)
-    if (!own.a && !own.b && matchesOther(only.title)) {
-      return { status: 'ambiguous', url: null, candidates: list }
+    if (!own.a && !own.b) {
+      if (matchesOther(only.title)) {
+        return { status: 'ambiguous', url: null, candidates: list }
+      }
+      if (only.stage) {
+        if (stageHint) {
+          if (!stageMatches(only.stage, stageHint)) {
+            return { status: 'ambiguous', url: null, candidates: list }
+          }
+        } else if (input.secondary === true && stageMatches(only.stage, 'A')) {
+          return { status: 'ambiguous', url: null, candidates: list }
+        } else if (input.secondary === false && !stageMatches(only.stage, 'A')) {
+          return { status: 'ambiguous', url: null, candidates: list }
+        }
+      }
     }
     return { status: 'matched', url: only.url, candidates: list }
   }
@@ -176,7 +128,6 @@ export function selectYouTubeStageForMatch(
   })
   if (exclusiveTeam.length === 1) return { status: 'matched', url: exclusiveTeam[0]!.url, candidates: list }
 
-  const stageHint = input.stageHint?.trim() || null
   if (stageHint) {
     const byStage = list.filter(candidate => stageMatches(candidate.stage, stageHint))
     if (byStage.length === 1) {
@@ -287,7 +238,7 @@ export class YouTubeChannelStreams {
       return `${normalizedUrl.slice(0, -'/live'.length)}/streams`
     }
     const videoId = new URL(normalizedUrl).searchParams.get('v')
-    if (!videoId || !VIDEO_ID.test(videoId)) return null
+    if (!videoId || !YOUTUBE_VIDEO_ID.test(videoId)) return null
     try {
       const oembedUrl = 'https://www.youtube.com/oembed?' + new URLSearchParams({
         url: `https://www.youtube.com/watch?v=${videoId}`,
@@ -302,7 +253,7 @@ export class YouTubeChannelStreams {
         network: this.network(),
         headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json', 'Accept-Encoding': 'gzip' },
       })
-      const payload = await readJson(result.response)
+      const payload = await readJson(result.response, undefined, signal)
       const authorUrl = object(payload) && typeof payload.author_url === 'string' ? parseYouTubeUrl(payload.author_url) : null
       return authorUrl?.endsWith('/live') ? `${authorUrl.slice(0, -'/live'.length)}/streams` : null
     } catch {
@@ -319,9 +270,11 @@ export class YouTubeChannelStreams {
     }
     let work = this.flights.get(key)
     if (!work) {
-      work = this.fetchLive(streamsUrl).then(candidates => {
-        if (this.cache.size >= MAX_CACHE_ENTRIES) this.cache.delete(this.cache.keys().next().value!)
-        this.cache.set(key, { at: this.now(), candidates })
+      work = this.fetchLive(streamsUrl).then(({ ok, candidates }) => {
+        if (ok) {
+          if (this.cache.size >= MAX_CACHE_ENTRIES) this.cache.delete(this.cache.keys().next().value!)
+          this.cache.set(key, { at: this.now(), candidates })
+        }
         return candidates
       }).finally(() => { this.flights.delete(key) })
       this.flights.set(key, work)
@@ -329,7 +282,7 @@ export class YouTubeChannelStreams {
     return structuredClone(await work)
   }
 
-  private async fetchLive(streamsUrl: string): Promise<YouTubeStageCandidate[]> {
+  private async fetchLive(streamsUrl: string): Promise<{ ok: boolean; candidates: YouTubeStageCandidate[] }> {
     try {
       const signal = AbortSignal.any([this.signal, AbortSignal.timeout(15_000)])
       const result = await safeFetch(streamsUrl, {
@@ -352,12 +305,12 @@ export class YouTubeChannelStreams {
       })
       if (!result.response.ok) {
         await result.response.body?.cancel()
-        return []
+        return { ok: false, candidates: [] }
       }
       const html = await readPlatformText(result.response, signal)
-      return parseYouTubeChannelLiveStreams(html)
+      return { ok: true, candidates: parseYouTubeChannelLiveStreams(html) }
     } catch {
-      return []
+      return { ok: false, candidates: [] }
     }
   }
 

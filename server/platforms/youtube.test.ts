@@ -24,10 +24,13 @@ describe('YouTube public page validation', () => {
     ['youtu.be/abcdefghijk?t=3', 'https://www.youtube.com/watch?v=abcdefghijk'],
     ['https://m.youtube.com/live/abcdefghijk', 'https://www.youtube.com/watch?v=abcdefghijk'],
     ['https://www.youtube.com/@esl', 'https://www.youtube.com/@esl/live'],
+    ['https://www.youtube.com/@ESLCS/streams', 'https://www.youtube.com/@ESLCS/live'],
     ['youtube.com/channel/UCPublicChannel/live', 'https://www.youtube.com/channel/UCPublicChannel/live'],
+    ['youtube.com/channel/UCPublicChannel/streams', 'https://www.youtube.com/channel/UCPublicChannel/live'],
     ['https://youtube.com/user/esl', 'https://www.youtube.com/user/esl/live'],
     // An old-style name straight after the host, as event pages link PGL and BLAST.
     ['https://www.youtube.com/PGL', 'https://www.youtube.com/PGL/live'],
+    ['https://www.youtube.com/PGL/streams', 'https://www.youtube.com/PGL/live'],
     ['youtube.com/BLASTPremier/live', 'https://www.youtube.com/BLASTPremier/live'],
   ])('canonicalizes %s', (input, expected) => {
     expect(parseYouTubeUrl(input)).toBe(expected)

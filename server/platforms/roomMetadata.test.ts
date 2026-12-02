@@ -114,6 +114,10 @@ describe('public room metadata normalization', () => {
     expect(youtubeMetadata(html('ytInitialData', initial), 'https://www.youtube.com/@test/streams', NOW)).toMatchObject({ status: 'live', title: '当前直播标题' })
     initial.contents.twoColumnBrowseResultsRenderer.tabs[0]!.tabRenderer.content.richGridRenderer.contents = [card('下次直播标题', false)]
     expect(youtubeMetadata(html('ytInitialData', initial), 'https://www.youtube.com/@test/streams', NOW)).toMatchObject({ status: 'offline', title: '下次直播标题' })
+    const upcomingWithLiveBadge = card('预告直播标题', true)
+    ;(upcomingWithLiveBadge.richItemRenderer.content.lockupViewModel as Record<string, unknown>).upcomingEventData = { startTime: '9999999999' }
+    initial.contents.twoColumnBrowseResultsRenderer.tabs[0]!.tabRenderer.content.richGridRenderer.contents = [upcomingWithLiveBadge]
+    expect(youtubeMetadata(html('ytInitialData', initial), 'https://www.youtube.com/@test/streams', NOW)).toMatchObject({ status: 'offline', title: '预告直播标题' })
     initial.contents.twoColumnBrowseResultsRenderer.tabs[0]!.tabRenderer.endpoint.commandMetadata.webCommandMetadata.url = '/@test/featured'
     expect(() => youtubeMetadata(html('ytInitialData', initial), 'https://www.youtube.com/@test/streams', NOW)).toThrow()
   })

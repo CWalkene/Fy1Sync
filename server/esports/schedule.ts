@@ -1,17 +1,17 @@
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { metadataUserAgent } from '../appIdentity'
-import { isProxyConnectFailure } from '../proxyDispatcher'
-import { dnsResolver, PinnedDispatcherPool, ProxyError, safeFetch, type Resolver } from '../safeFetch'
+import { PinnedDispatcherPool, type Resolver } from '../safeFetch'
 import { currentMatches, parseSchedule, ScheduleFormatError } from './parser'
 import { normalizeTournamentPath, queryTournamentTiers, type TournamentTier } from './tiers'
+import { fetchLiquipediaJson } from './liquipediaFetch'
 import { cooldownRound, DispatchTurns, LiquipediaCoolingDown, LiquipediaRateLimit, pause, verificationNotBefore, VerificationRoundEnded } from './liquipediaRateLimit'
 import { channelLinksUrl, eventChannels, matchChannel, type EventChannels } from './streamChannels'
 import type { Cs2ScheduleEvent } from '../../electron/featureContracts'
 import type { Cs2Match, Cs2Schedule, ScheduleYouTubeResolveResult, StreamTitle, StreamTitleInput } from './types'
 import { TeamLogoCache } from './teamLogos'
 import { diagnosticDetails } from '../errorDetails'
-import { atomicJson, liquipediaConfig, readBounded, readJson, SCHEDULE_UNAVAILABLE as UNAVAILABLE, UPSTREAM_LIMITED } from './metadataIo'
+import { atomicJson, readBounded, SCHEDULE_UNAVAILABLE as UNAVAILABLE, UPSTREAM_LIMITED } from './metadataIo'
 import { scheduleArguments, scheduleFocusArguments, verificationRoundArgument } from './scheduleArguments'
 import { StreamTitles } from './streamTitles'
 import { YouTubeChannelStreams } from './youtubeChannelStreams'
@@ -463,91 +463,50 @@ export class EsportsService {
       await pause(25, signal)
     }
   }
+  liquipediaCoordinator(): { rateLimit: LiquipediaRateLimit; turns: DispatchTurns } {
+    return { rateLimit: this.rateLimit, turns: this.turns }
+  }
+
   private async fetchMetadata(url: string, kind: 'parse' | 'tier' | 'channel', verification?: { round: string; limited: boolean }): Promise<unknown> {
-    if (!verification) this.rateLimit.throwIfCooling()
-    const config = liquipediaConfig()
-    if (url === SCHEDULE_URL) config.requestTimeoutMs = SCHEDULE_REQUEST_TIMEOUT_MS
-    const transport = new AbortController()
-    const signal = AbortSignal.any([this.lifetime.signal, transport.signal])
-    const timeout = () => setTimeout(() => transport.abort(new DOMException('Metadata request timed out', 'TimeoutError')), config.requestTimeoutMs)
-    let timer: ReturnType<typeof setTimeout> | undefined = timeout()
-    let startedAt = this.now()
     let dispatched = false
-    let slotReserved = false
-    let quotaError: RateLimited | LiquipediaCoolingDown | VerificationRoundEnded | undefined
     const observeParse = kind === 'parse' && this.options.onRefresh !== undefined
-    const resolveHost = this.options.resolve ?? dnsResolver
-    let dnsError: unknown
-    const recordLimit = async (response: Response) => {
-      if (verification) verification.limited = true
-      await this.rateLimit.rateLimited(response.headers.get('retry-after'), signal, response.headers.get('date'))
-      this.scheduleBackgroundRefresh()
-      this.notify('schedule-updated')
-    }
-    try {
-      const result = await safeFetch(url, config, {
-        signal, dispatcherPool: this.pool,
-        resolve: observeParse ? async hostname => {
-          try { return await resolveHost(hostname) } catch (error) { dnsError = error; throw error }
-        } : this.options.resolve,
-        headers: { 'User-Agent': this.options.userAgent ?? metadataUserAgent(this.options.version), 'Accept-Encoding': 'gzip', Accept: 'application/json' },
-        fetchImpl: async (input, init) => {
-          // Reserve immediately before dispatch; slow proxy/DNS decisions cannot bunch requests.
-          // Do not charge queue wait time against the HTTP request timeout, and reuse the already-reserved
-          // slot when safeFetch falls back across PAC routes after a local proxy connection failure.
-          if (!slotReserved) {
-            try {
-              clearTimeout(timer)
-              timer = undefined
-              if (verification) {
-                if (dispatched) throw new Error('Verification request already dispatched')
-                await this.rateLimit.waitForVerification(verification.round, signal)
-                signal.throwIfAborted()
-                if (!this.rateLimit.isVerificationRound(verification.round)) throw new VerificationRoundEnded()
-              } else {
-                if (kind === 'parse') await this.parseSlot(signal)
-                else await this.turns.wait('tier', signal)
-                this.rateLimit.throwIfCooling()
-              }
-              slotReserved = true
-              timer = timeout()
-            } catch (error) {
-              if (error instanceof RateLimited || error instanceof LiquipediaCoolingDown || error instanceof VerificationRoundEnded) quotaError = error
-              throw error
-            }
-          }
-          startedAt = this.now()
-          let response: Response
-          try {
-            response = await (this.options.request ?? fetch)(input, init)
-          } catch (error) {
-            if (!isProxyConnectFailure(error)) {
-              slotReserved = false
-              dispatched = true
-            }
-            throw error
-          }
-          slotReserved = false
-          dispatched = true
-          if (response.status === 429) await recordLimit(response)
-          return response
-        },
-      }).catch(error => {
-        if (dnsError !== undefined && error instanceof ProxyError && error.reason === 'dns-failed') Object.assign(error, { cause: dnsError })
-        throw quotaError ?? error
-      })
-      try {
-        const payload = await readJson(result.response)
+    return fetchLiquipediaJson({
+      url,
+      userAgent: this.options.userAgent ?? metadataUserAgent(this.options.version),
+      signal: this.lifetime.signal,
+      pool: this.pool,
+      rateLimit: this.rateLimit,
+      now: this.now,
+      request: this.options.request,
+      resolve: this.options.resolve,
+      requestTimeoutMs: url === SCHEDULE_URL ? SCHEDULE_REQUEST_TIMEOUT_MS : undefined,
+      skipInitialCooldownCheck: Boolean(verification),
+      observeDnsCause: observeParse,
+      rethrowTransportAbortOn200: observeParse,
+      isQuotaError: error => error instanceof RateLimited || error instanceof VerificationRoundEnded,
+      reserveSlot: async signal => {
+        if (verification) {
+          if (dispatched) throw new Error('Verification request already dispatched')
+          await this.rateLimit.waitForVerification(verification.round, signal)
+          signal.throwIfAborted()
+          if (!this.rateLimit.isVerificationRound(verification.round)) throw new VerificationRoundEnded()
+          return
+        }
+        if (kind === 'parse') await this.parseSlot(signal)
+        else await this.turns.wait('tier', signal)
+        this.rateLimit.throwIfCooling()
+      },
+      onDispatched: () => { dispatched = true },
+      onRateLimited: async (response, signal) => {
+        if (verification) verification.limited = true
+        await this.rateLimit.rateLimited(response.headers.get('retry-after'), signal, response.headers.get('date'))
+        this.scheduleBackgroundRefresh()
+        this.notify('schedule-updated')
+      },
+      onSucceeded: startedAt => {
         if (!verification) this.rateLimit.succeeded(startedAt)
-        return payload
-      } catch (error) {
-        if (observeParse && result.response.status === 200 && transport.signal.aborted) throw transport.signal.reason
-        const upstream = diagnosticDetails(error).upstream
-        if (result.response.status !== 429 && upstream && typeof upstream === 'object' && !Array.isArray(upstream)
-          && (upstream.code === 'ratelimited' || upstream.code === 'rate-limited')) await recordLimit(result.response)
-        throw error
-      }
-    } finally { clearTimeout(timer) }
+      },
+    })
   }
   private async refreshTiers(): Promise<void> {
     const cached = this.disk.loadTiers(), now = this.now()

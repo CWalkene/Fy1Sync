@@ -132,7 +132,7 @@ export class RelayScheduleService {
     } catch { return null }
   }
 
-  private async request(path: string, accept: string, etag?: string | null): Promise<Response> {
+  private async request(path: string, accept: string, etag?: string | null): Promise<{ response: Response; signal: AbortSignal }> {
     const config = metadataConfig(), local = this.origin.protocol === 'http:'
     config.hosts = [this.origin.hostname.replace(/^\[|\]$/g, '')]
     config.allowNonStandardPorts = !!this.origin.port
@@ -144,7 +144,7 @@ export class RelayScheduleService {
       headers: { 'User-Agent': metadataUserAgent(this.options.version), Accept: accept, 'Accept-Encoding': 'gzip',
         ...(etag ? { 'If-None-Match': etag } : {}) },
     })
-    return response
+    return { response, signal }
   }
 
   getCs2Schedule(raw?: { refresh?: boolean }): Promise<Cs2Schedule> {
@@ -216,13 +216,13 @@ export class RelayScheduleService {
 
   private async refresh(): Promise<void> {
     try {
-      const response = await this.request('/v1/cs2/schedule', 'application/json', this.cache?.etag)
+      const { response, signal } = await this.request('/v1/cs2/schedule', 'application/json', this.cache?.etag)
       if (response.status === 304 && !response.redirected && this.cache?.etag) {
         this.lifetime.signal.throwIfAborted()
         this.cache.receivedAt = this.now()
       } else {
         if (response.status !== 200 || response.redirected) throw await httpErrorDetails(response)
-        const schedule = parseRelaySchedule(JSON.parse((await readBody(response, SCHEDULE_MAX_BYTES)).toString('utf8')))
+        const schedule = parseRelaySchedule(JSON.parse((await readBody(response, SCHEDULE_MAX_BYTES, signal)).toString('utf8')))
         this.lifetime.signal.throwIfAborted()
         const etag = strongEtag(response.headers.get('etag'))
         this.cache = { origin: this.origin.origin, receivedAt: this.now(), etag, schedule }
@@ -291,13 +291,13 @@ export class RelayScheduleService {
   }
 
   private async downloadLogo(logo: RelayLogo): Promise<void> {
-    const response = await this.request(`/v1/cs2/logos/${logo.key}?v=${logo.sha256}`, 'image/png,image/jpeg,image/webp')
+    const { response, signal } = await this.request(`/v1/cs2/logos/${logo.key}?v=${logo.sha256}`, 'image/png,image/jpeg,image/webp')
     const size = response.headers.get('content-length')
     if (response.status !== 200 || response.redirected || (size !== null && (!/^\d+$/.test(size) || Number(size) > LOGO_MAX_BYTES))) {
       void response.body?.cancel().catch(() => {})
       throw new Error('Invalid relay logo response')
     }
-    const bytes = await readBody(response, LOGO_MAX_BYTES)
+    const bytes = await readBody(response, LOGO_MAX_BYTES, signal)
     this.lifetime.signal.throwIfAborted()
     if (this.wantedLogos.get(logo.key)?.sha256 !== logo.sha256) return
     writeRelayTeamLogo(this.options.userDataDir, logo.key, bytes, logo.sha256, this.now())

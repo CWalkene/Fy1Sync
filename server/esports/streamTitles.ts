@@ -11,8 +11,25 @@ export const TITLE_TTL_MS = 120_000
 let titleActive = 0
 const titleWaiters: Array<() => void> = []
 async function titleSlot<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T> {
-  if (titleActive >= 4) await new Promise<void>(resolve => titleWaiters.push(resolve))
-  else titleActive++
+  signal.throwIfAborted()
+  if (titleActive >= 4) {
+    await new Promise<void>((resolve, reject) => {
+      const waiter = () => {
+        signal.removeEventListener('abort', onAbort)
+        resolve()
+      }
+      const onAbort = () => {
+        const index = titleWaiters.indexOf(waiter)
+        if (index >= 0) titleWaiters.splice(index, 1)
+        reject(signal.reason)
+      }
+      titleWaiters.push(waiter)
+      signal.addEventListener('abort', onAbort, { once: true })
+      if (signal.aborted) onAbort()
+    })
+  } else {
+    titleActive++
+  }
   try { signal.throwIfAborted(); return await run() }
   finally {
     const next = titleWaiters.shift()
@@ -66,9 +83,12 @@ export class StreamTitles {
       if (cached && now >= cached.at && now - cached.at < TITLE_TTL_MS) return structuredClone(cached.value)
       let work = this.flights.get(key)
       if (!work) {
-        work = titleSlot(this.signal, () => this.fetchTitle(stream)).then(value => {
-          if (this.titles.size >= 256) this.titles.delete(this.titles.keys().next().value!)
-          this.titles.set(key, { at: this.now(), value }); return value
+        work = titleSlot(this.signal, () => this.fetchTitle(stream)).then(({ ok, value }) => {
+          if (ok) {
+            if (this.titles.size >= 256) this.titles.delete(this.titles.keys().next().value!)
+            this.titles.set(key, { at: this.now(), value })
+          }
+          return value
         }).finally(() => { this.flights.delete(key) })
         this.flights.set(key, work)
       }
@@ -76,9 +96,9 @@ export class StreamTitles {
     }))
   }
 
-  private async fetchTitle(stream: StreamTitleInput): Promise<StreamTitle> {
+  private async fetchTitle(stream: StreamTitleInput): Promise<{ ok: boolean; value: StreamTitle }> {
     const fallback: StreamTitle = { ...stream, title: null, stage: null, live: null }
-    if (stream.platform === 'youtube' && stream.videoId === null) return fallback
+    if (stream.platform === 'youtube' && stream.videoId === null) return { ok: true, value: fallback }
     try {
       const url = stream.platform === 'youtube'
         ? 'https://www.youtube.com/oembed?' + new URLSearchParams({ url: `https://www.youtube.com/watch?v=${stream.videoId}`, format: 'json' })
@@ -91,19 +111,19 @@ export class StreamTitles {
         ...(stream.platform === 'twitch' ? { method: 'POST', body: JSON.stringify({ operationName: 'StreamTitle',
           query: 'query StreamTitle($login: String!) { user(login: $login) { stream { title type } } }', variables: { login: stream.channel } }) } : {}),
       })
-      const data = await readJson(result.response)
-      if (!object(data)) return fallback
+      const data = await readJson(result.response, undefined, signal)
+      if (!object(data)) return { ok: false, value: fallback }
       if (stream.platform === 'youtube') {
         const title = cleanTitle(data.title)
-        return { ...fallback, title, stage: title ? titleStage(title) : null }
+        return { ok: true, value: { ...fallback, title, stage: title ? titleStage(title) : null } }
       }
-      if (data.errors || !object(data.data) || !object(data.data.user)) return fallback
+      if (data.errors || !object(data.data) || !object(data.data.user)) return { ok: false, value: fallback }
       const liveStream = data.data.user.stream
-      if (liveStream === null) return { ...fallback, live: false }
-      if (!object(liveStream) || typeof liveStream.type !== 'string') return fallback
+      if (liveStream === null) return { ok: true, value: { ...fallback, live: false } }
+      if (!object(liveStream) || typeof liveStream.type !== 'string') return { ok: false, value: fallback }
       const title = cleanTitle(liveStream.title)
-      return { ...fallback, title, stage: title ? titleStage(title) : null, live: liveStream.type === 'live' }
-    } catch { return fallback }
+      return { ok: true, value: { ...fallback, title, stage: title ? titleStage(title) : null, live: liveStream.type === 'live' } }
+    } catch { return { ok: false, value: fallback } }
   }
 
   async dispose(): Promise<void> { await Promise.allSettled(this.flights.values()); this.titles.clear() }

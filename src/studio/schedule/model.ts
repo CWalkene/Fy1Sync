@@ -157,13 +157,23 @@ function teamTokens(team: Cs2Team): string[] {
   return [...tokens]
 }
 
+const tokenBoundaryRegexCache = new Map<string, RegExp>()
+
+function tokenBoundaryRegex(token: string): RegExp {
+  let cached = tokenBoundaryRegexCache.get(token)
+  if (!cached) {
+    cached = new RegExp(`(?:^|[^a-z0-9])${token.split('').join('\\.?')}(?:$|[^a-z0-9])`, 'i')
+    tokenBoundaryRegexCache.set(token, cached)
+  }
+  return cached
+}
+
 function titleMentionsTeam(title: string, team: Cs2Team): boolean {
   const lower = title.toLowerCase()
   const compactTitle = compact(title)
   for (const token of teamTokens(team)) {
     if (token.length <= 3 && /^[a-z0-9]+$/.test(token)) {
-      const boundary = new RegExp(`(?:^|[^a-z0-9])${token.split('').join('\\.?')}(?:$|[^a-z0-9])`, 'i')
-      if (boundary.test(lower)) return true
+      if (tokenBoundaryRegex(token).test(lower)) return true
     } else if (compactTitle.includes(token)) {
       return true
     }

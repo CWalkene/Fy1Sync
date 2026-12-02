@@ -29,11 +29,12 @@ export function parseYouTubeUrl(input: string): string | null {
   if (!YOUTUBE_HOSTS.has(host)) return null
   const id = path === '/watch' ? url.searchParams.get('v') : path.match(/^\/live\/([a-zA-Z0-9_-]{11})$/)?.[1]
   if (id && VIDEO_ID.test(id)) return `https://www.youtube.com/watch?v=${id}`
-  if (/^\/@[^/?#\s]{1,100}(?:\/live)?$/.test(path) || /^\/(?:channel|c|user)\/[a-zA-Z0-9_-]{1,100}(?:\/live)?$/.test(path)) {
-    return `https://www.youtube.com${path.endsWith('/live') ? path : `${path}/live`}`
+  const channelMatch = /^(\/@[^/?#\s]{1,100}|\/(?:channel|c|user)\/[a-zA-Z0-9_-]{1,100})(?:\/(?:live|streams))?$/.exec(path)
+  if (channelMatch) {
+    return `https://www.youtube.com${channelMatch[1]}/live`
   }
   // An old-style channel name straight after the host (youtube.com/PGL), as event pages still link it.
-  const legacy = /^\/([a-zA-Z0-9_-]{3,100})(?:\/live)?$/.exec(path)?.[1]
+  const legacy = /^\/([a-zA-Z0-9_-]{3,100})(?:\/(?:live|streams))?$/.exec(path)?.[1]
   if (legacy && !RESERVED_PATHS.has(legacy.toLowerCase())) return `https://www.youtube.com/${legacy}/live`
   return null
 }

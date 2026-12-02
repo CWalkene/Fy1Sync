@@ -104,6 +104,84 @@ describe('youtubeChannelStreams', () => {
     expect(selectYouTubeStageForMatch(genericTitles, {
       teams: ['NAVI', 'G2 Esports'],
     })).toMatchObject({ status: 'ambiguous', url: null, candidates: genericTitles })
+
+    const chineseStages = [
+      { videoId: 'StageMain11', url: 'https://www.youtube.com/watch?v=StageMain11', title: '主舞台 IEM Day 1', stage: '主舞台' },
+      { videoId: 'StageSub222', url: 'https://www.youtube.com/watch?v=StageSub222', title: '副舞台 IEM Day 1', stage: '副舞台' },
+    ]
+    expect(selectYouTubeStageForMatch(chineseStages, {
+      teams: ['NAVI', 'G2 Esports'],
+      stageHint: 'a',
+    })).toMatchObject({ status: 'matched', url: 'https://www.youtube.com/watch?v=StageMain11' })
+    expect(selectYouTubeStageForMatch(chineseStages, {
+      teams: ['NAVI', 'G2 Esports'],
+      stageHint: 'b',
+    })).toMatchObject({ status: 'matched', url: 'https://www.youtube.com/watch?v=StageSub222' })
+  })
+
+  it('returns ambiguous for a single live stream whose stage conflicts with stageHint or secondary', () => {
+    const onlyStageA = [
+      { videoId: 'StageA11111', url: 'https://www.youtube.com/watch?v=StageA11111', title: '[A] IEM Group Stage Day 1', stage: 'A' },
+    ]
+    expect(selectYouTubeStageForMatch(onlyStageA, {
+      teams: ['NAVI', 'G2 Esports'],
+      stageHint: 'b',
+    })).toMatchObject({ status: 'ambiguous', url: null, candidates: onlyStageA })
+    expect(selectYouTubeStageForMatch(onlyStageA, {
+      teams: ['NAVI', 'G2 Esports'],
+      secondary: true,
+    })).toMatchObject({ status: 'ambiguous', url: null, candidates: onlyStageA })
+    expect(selectYouTubeStageForMatch(onlyStageA, {
+      teams: ['NAVI', 'G2 Esports'],
+      stageHint: 'a',
+    })).toMatchObject({ status: 'matched', url: 'https://www.youtube.com/watch?v=StageA11111' })
+
+    const onlyStageB = [
+      { videoId: 'StageB22222', url: 'https://www.youtube.com/watch?v=StageB22222', title: '副舞台 IEM Group Stage Day 1', stage: '副舞台' },
+    ]
+    expect(selectYouTubeStageForMatch(onlyStageB, {
+      teams: ['NAVI', 'G2 Esports'],
+      secondary: false,
+    })).toMatchObject({ status: 'ambiguous', url: null, candidates: onlyStageB })
+  })
+
+  it('accepts /streams channel URLs and does not cache transient fetch failures', async () => {
+    expect(scheduleYouTubeResolveArguments({
+      url: 'https://www.youtube.com/@ESLCS/streams',
+      teams: ['NAVI', 'G2 Esports'],
+    }).url).toBe('https://www.youtube.com/@ESLCS/live')
+
+    const html = streamsPageHtml([
+      lockupVideo('wsOLGm305Dk', '[A] Team Falcons vs. 100 Thieves', 'THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE'),
+    ])
+    const request = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response('bad gateway', { status: 502 }))
+      .mockResolvedValueOnce(new Response(html, { status: 200, headers: { 'content-type': 'text/html' } }))
+    const pool = new PinnedDispatcherPool()
+    const controller = new AbortController()
+    const service = new YouTubeChannelStreams(
+      { request, resolve: async () => ['93.184.216.34'] },
+      () => 1_796_191_572_508,
+      controller.signal,
+      pool,
+    )
+    try {
+      const failed = await service.resolve({
+        url: 'https://www.youtube.com/@ESLCS/streams',
+        teams: ['Team Falcons', '100 Thieves'],
+      })
+      expect(failed).toEqual({ status: 'none', url: null, candidates: [] })
+      const retried = await service.resolve({
+        url: 'https://www.youtube.com/@ESLCS/streams',
+        teams: ['Team Falcons', '100 Thieves'],
+      })
+      expect(retried.status).toBe('matched')
+      expect(retried.url).toBe('https://www.youtube.com/watch?v=wsOLGm305Dk')
+      expect(request).toHaveBeenCalledTimes(2)
+    } finally {
+      await service.dispose()
+      await pool.dispose()
+    }
   })
 
   it('refuses invalid arguments and fetches channel /streams with caching', async () => {

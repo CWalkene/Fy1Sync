@@ -334,6 +334,12 @@ describe('shared schedule service', () => {
     const results = await service.getStreamTitles({ streams: [youtube, twitch, { ...youtube, videoId: null }] })
     expect(results.map(r => [r.title, r.live])).toEqual([[null, null], [null, false], [null, null]])
     expect(request).toHaveBeenCalledTimes(2)
+    // Failed YouTube lookup was not cached for 120s, so a retry succeeds immediately while Twitch offline stays cached.
+    request.mockImplementation(async input => String(input).includes('oembed')
+      ? response({ title: '[A] Recovered Match' }) : response({ data: { user: { stream: null } } }))
+    const retried = await service.getStreamTitles({ streams: [youtube, twitch] })
+    expect(retried.map(r => [r.title, r.live])).toEqual([['[A] Recovered Match', null], [null, false]])
+    expect(request).toHaveBeenCalledTimes(3)
   })
   it('limits concurrent title requests across calls to four', async () => {
     let active = 0, peak = 0

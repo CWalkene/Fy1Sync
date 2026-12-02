@@ -213,4 +213,59 @@ describe('schedule streams', () => {
     expect(onWatch).toHaveBeenCalledWith('https://www.youtube.com/watch?v=wsOLGm305Dk')
     expect(onClose).toHaveBeenCalled()
   })
+
+  it('does not silently open a conflicting YouTube link when stage resolution fails and disables other buttons while resolving', async () => {
+    reply = schedule([
+      match('a', 'Team Falcons', [
+        { platform: 'twitch', entry: 'PGL', channel: 'pgl', url: 'https://www.twitch.tv/pgl', missing: null, videoId: null },
+        { platform: 'youtube', entry: 'PGL', channel: null, url: 'https://www.youtube.com/watch?v=Vz0HzIrMyfA', missing: null, videoId: 'Vz0HzIrMyfA' },
+      ]),
+      {
+        ...match('b', 'BB Team', [
+          { platform: 'twitch', entry: 'PGL_CS2', channel: 'pgl_cs2', url: 'https://www.twitch.tv/pgl_cs2', missing: null, videoId: null },
+        ]),
+        teams: [{ name: 'BB Team', short: 'BB', logo: null }, { name: 'Nemiga Gaming', short: 'Nemiga', logo: null }],
+      },
+    ])
+    let finishResolve!: (value: unknown) => void
+    invoke.mockImplementation(async (method: string) => {
+      if (method === 'getCs2Schedule') return { ok: true, value: reply }
+      if (method === 'getStreamTitles') {
+        return {
+          ok: true,
+          value: [
+            { platform: 'youtube', channel: 'PGL', videoId: 'Vz0HzIrMyfA', title: '[B] BB Team vs. Nemiga Gaming', stage: 'B', live: null },
+          ],
+        }
+      }
+      if (method === 'resolveScheduleYouTubeStream') {
+        return new Promise((resolve) => { finishResolve = resolve })
+      }
+      return { ok: true, value: [] }
+    })
+    const onWatch = vi.fn(), onClose = vi.fn()
+    render(<ScheduleSheet onClose={onClose} onWatch={onWatch} />)
+    await settle()
+
+    const rowA = screen.getByRole('listitem', { name: 'Team Falcons 对 Rival' })
+    const rowB = screen.getByRole('listitem', { name: 'BB Team 对 Nemiga Gaming' })
+    fireEvent.click(within(rowA).getByRole('button', { name: /YouTube/ }))
+
+    // All stream buttons across rows are disabled while stage resolution is in flight.
+    expect(within(rowA).getByRole('button', { name: /Twitch/ })).toBeDisabled()
+    expect(within(rowB).getByRole('button', { name: /Twitch/ })).toBeDisabled()
+
+    await act(async () => {
+      finishResolve({ ok: false, code: 'unavailable', message: '无法获取频道直播列表' })
+    })
+    await settle()
+
+    expect(onWatch).not.toHaveBeenCalled()
+    expect(onClose).not.toHaveBeenCalled()
+    const picker = within(rowA).getByRole('group', { name: /YouTube 舞台选择/ })
+    expect(picker).toHaveTextContent('原 YouTube 链接与本场对阵不符')
+    fireEvent.click(within(picker).getByRole('button', { name: '仍打开原链接' }))
+    expect(onWatch).toHaveBeenCalledWith('https://www.youtube.com/watch?v=Vz0HzIrMyfA')
+    expect(onClose).toHaveBeenCalled()
+  })
 })

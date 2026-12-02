@@ -1,7 +1,7 @@
 /** Main-process services without Electron imports or a network listener. */
 
 import { InvalidNetworkPreferencePatch, isDomesticRouting, type NetworkPreferencePatch, type NetworkPreferencesService } from '../electron/networkPreferences'
-import { DEFAULT_MEDIA_NETWORK, timeoutSignal, validMediaNetwork } from './mediaNetworkOptions'
+import { DEFAULT_MEDIA_NETWORK, effectiveTimeoutMs, timeoutSignal, validMediaNetwork } from './mediaNetworkOptions'
 import { validateDirectOptions, type DirectStreamOptions } from '../src/core/directStream'
 import { MAX_MEDIA_INPUT_LENGTH } from '../src/core/mediaInput'
 import { types as utilTypes } from 'node:util'
@@ -644,7 +644,7 @@ export function createResolverDeps(proxy: ProxyConfig, registerMedia: (url: stri
     fetchBytes: async (url: string, init?: RequestInit) => await request(url, init, 'binary') as Uint8Array,
     fetchPage: async (url: string, init?: RequestInit) => await request(url, init, 'page') as import('./platforms/types').PlatformPage,
     fetchPlaylist: async (url: string) => {
-      const signal = timeoutSignal(network?.media?.requestTimeoutMs ?? proxy.requestTimeoutMs, network?.signal)
+      const signal = timeoutSignal(effectiveTimeoutMs(network?.media?.requestTimeoutMs, proxy.requestTimeoutMs), network?.signal)
       playlistAccess = mediaChild(mediaEntry(url))
       const { response, finalUrl } = await safeFetch(url, mediaRequestPolicy(proxy), { signal, fetchImpl, network, mediaAccess: playlistAccess })
       if (!response.ok) { await response.body?.cancel(); throw new StreamFailureError(httpFailure(response.status)) }

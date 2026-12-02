@@ -567,4 +567,28 @@ describe('media fetch and HLS', () => {
     await vi.waitFor(() => expect(upstreamCancelled).toBe(true))
     await f.registry.dispose()
   })
+
+  it('strips capitalized Range headers case-insensitively on HLS playlists and 206 retries', async () => {
+    const sentRanges: Array<string | null> = []
+    const f = fixture(PLAYLIST, {
+      fetchImpl: (async (_input, init) => {
+        const range = new Headers(init?.headers).get('range')
+        sentRanges.push(range)
+        if (range) return new Response('#EXTM3U\n#EXTINF:4,\nseg.ts\n', { status: 206 })
+        return new Response('#EXTM3U\n#EXTINF:4,\nseg.ts\n', { status: 200 })
+      }) as typeof fetch,
+    })
+    try {
+      const known = f.registry.register('https://video-weaver.ttvnw.net/live/index.m3u8', { Range: 'bytes=0-10' })
+      expect((await f.registry.handle(request(known))).status).toBe(200)
+      expect(sentRanges).toEqual([null])
+
+      sentRanges.length = 0
+      const extensionless = f.registry.register('https://video-weaver.ttvnw.net/live/stream', { Range: 'bytes=0-10' })
+      expect((await f.registry.handle(request(extensionless))).status).toBe(200)
+      expect(sentRanges).toEqual(['bytes=0-10', null])
+    } finally {
+      await f.registry.dispose()
+    }
+  })
 })

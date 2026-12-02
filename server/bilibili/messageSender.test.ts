@@ -458,4 +458,30 @@ describe('BilibiliMessageSender', () => {
     const validBigSend = await bigSender.send({ room: 'bilibili:600001', text: '64位账号正常发送', expectedUid: bigUid })
     expect(validBigSend.status).toBe('accepted')
   })
+
+  it('fetches room limit on demand after readNav when sending >20 chars with an empty or expired limit cache', async () => {
+    let limitCalls = 0
+    let roomLimit = 30
+    const sender = createSender({
+      fetchImpl: async input => {
+        const url = String(input)
+        if (url.includes('/nav')) return Response.json(NAV_OK)
+        if (url.includes('getInfoByUser')) {
+          limitCalls++
+          return Response.json({ code: 0, data: { property: { danmu: { length: roomLimit } } } })
+        }
+        return Response.json({ code: 0, message: '', msg: '', data: {} })
+      },
+    })
+    const twentyFive = '一'.repeat(25)
+    const allowed = await sender.send({ room: 'bilibili:600001', text: twentyFive, expectedUid: '42001' })
+    expect(allowed.status).toBe('accepted')
+    expect(limitCalls).toBe(1)
+
+    roomLimit = 20
+    const blocked = await sender.send({ room: 'bilibili:600002', text: twentyFive, expectedUid: '42001' })
+    expect(blocked.status).toBe('failed')
+    expect(blocked.message).toContain('最多 20 字')
+    expect(limitCalls).toBe(2)
+  })
 })

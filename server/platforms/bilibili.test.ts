@@ -209,4 +209,17 @@ describe('Bilibili actual upstream quality', () => {
     const lower = await resolveBilibili('12345', dependencies('150', fixture(150, [80, 150, 250, 400])))
     expect(lower.ok && lower.stream.qualities?.every(item => !item.requiresLogin)).toBe(true)
   })
+
+  it('skips malformed url_info entries and falls back to the next valid CDN line', async () => {
+    const payload = fixture(10000)
+    payload.data.playurl_info.playurl.stream[0]!.format[0]!.codec[1]!.url_info = [
+      { host: 'not-a-valid-host', extra: '?bad=1' },
+      { host: 'https://valid-fallback.bilivideo.com', extra: '?sig=good' },
+    ]
+    const result = await resolveBilibili('12345', dependencies('10000', payload))
+    expect(result).toMatchObject({
+      ok: true,
+      stream: { url: 'https://valid-fallback.bilivideo.com/avc.m3u8?sig=good' },
+    })
+  })
 })

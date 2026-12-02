@@ -3,6 +3,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mediaRequestPolicy, type ProxyConfig } from './config'
 import { mediaChild, mediaEntry, type MediaAccess, type MediaAccessScope } from './mediaAccess'
 import { rewritePlaylist, shouldRewrite } from './hlsRewrite'
+import { sniffHlsPlaylist } from './hlsSniff'
+import { effectiveTimeoutMs } from './mediaNetworkOptions'
 import type { NetworkContext } from './networkPolicy'
 import { classifyNetworkFailure, StreamFailureError, type StreamFailure } from './networkFailure'
 import { hasSensitiveHeaders, PinnedDispatcherPool, ProxyError, safeFetch, type Resolver } from './safeFetch'
@@ -182,9 +184,10 @@ export class MediaRegistry {
     request.signal.addEventListener('abort', abort, { once: true })
     if (request.signal.aborted) controller.abort()
     const timeoutAbort = () => controller.abort(new DOMException('媒体读取超时', 'TimeoutError'))
-    const configuredTimeout = (resource.network ?? this.deps.network)?.media?.requestTimeoutMs
-    const timeoutMs = configuredTimeout === undefined ? this.deps.config.requestTimeoutMs
-      : configuredTimeout > 0 ? configuredTimeout : 20_000
+    const timeoutMs = effectiveTimeoutMs(
+      (resource.network ?? this.deps.network)?.media?.requestTimeoutMs,
+      this.deps.config.requestTimeoutMs || 20_000,
+    )
     let timeout = timeoutMs > 0 ? setTimeout(timeoutAbort, timeoutMs) : undefined
     let cleaned = false
     const cleanup = () => {
@@ -223,14 +226,12 @@ export class MediaRegistry {
       if (/(^|\.)(bilivideo\.com|hdslb\.com)$/i.test(host)) headers.referer = 'https://live.bilibili.com/'
       if (/(^|\.)huya\.com$/i.test(host)) headers.referer = 'https://www.huya.com/'
       for (const [name, value] of Object.entries(resource.headers ?? {})) {
-        for (const existing of Object.keys(headers)) {
-          if (existing.toLowerCase() === name.toLowerCase()) delete headers[existing]
-        }
+        deleteHeader(headers, name)
         headers[name] = value
       }
       // FFmpeg probes HTTP inputs with Range. Playlists need a complete body so
       // every nested URL can be replaced before reaching the local consumer.
-      if (knownPlaylist) delete headers.range
+      if (knownPlaylist) deleteHeader(headers, 'range')
       const connectionScope = JSON.stringify([this.contextId(resource.network ?? this.deps.network),
         createHash('sha256').update(JSON.stringify(Object.entries(resource.headers ?? {}).sort(([a], [b]) => a.localeCompare(b)))).digest('hex')])
       const fetchResource = (usePool: boolean) => safeFetch(resource.url, mediaRequestPolicy(this.deps.config), {
@@ -260,15 +261,15 @@ export class MediaRegistry {
       let upstreamBody: ReadableStream<Uint8Array> | null = upstream.body
       let playlist = false
       if (request.method === 'GET' && upstream.ok && upstreamBody) {
-        let sniffed = await sniffPlaylist(upstreamBody)
+        let sniffed = await sniffHlsPlaylist(upstreamBody, { signal: controller.signal, rejectAmbiguousPrefix: true })
         upstreamBody = sniffed.body
-        if (sniffed.playlist && upstream.status === 206 && headers.range) {
+        if (sniffed.playlist && upstream.status === 206 && hasHeader(headers, 'range')) {
           await upstreamBody.cancel().catch(() => {})
-          delete headers.range
+          deleteHeader(headers, 'range')
           result = await fetchWithRetry()
           upstream = result.response
           if (upstream.body) {
-            sniffed = await sniffPlaylist(upstream.body)
+            sniffed = await sniffHlsPlaylist(upstream.body, { signal: controller.signal, rejectAmbiguousPrefix: true })
             upstreamBody = sniffed.body
           } else { upstreamBody = null; sniffed.playlist = false }
         }
@@ -519,9 +520,7 @@ export class MediaRegistry {
       this.prefetchedSeen.add(id)
       const controller = new AbortController()
       const network = resource.network ?? this.deps.network
-      const configuredTimeout = network?.media?.requestTimeoutMs
-      const timeoutMs = configuredTimeout === undefined ? this.deps.config.requestTimeoutMs
-        : configuredTimeout > 0 ? configuredTimeout : 20_000
+      const timeoutMs = effectiveTimeoutMs(network?.media?.requestTimeoutMs, this.deps.config.requestTimeoutMs || 20_000)
       const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : undefined
       const onNetworkAbort = () => controller.abort()
       network?.signal?.addEventListener('abort', onNetworkAbort, { once: true })
@@ -539,9 +538,7 @@ export class MediaRegistry {
           if (/(^|\.)(bilivideo\.com|hdslb\.com)$/i.test(host)) headers.referer = 'https://live.bilibili.com/'
           if (/(^|\.)huya\.com$/i.test(host)) headers.referer = 'https://www.huya.com/'
           for (const [name, value] of Object.entries(resource.headers ?? {})) {
-            for (const existing of Object.keys(headers)) {
-              if (existing.toLowerCase() === name.toLowerCase()) delete headers[existing]
-            }
+            deleteHeader(headers, name)
             headers[name] = value
           }
           const connectionScope = JSON.stringify([this.contextId(network),
@@ -560,7 +557,7 @@ export class MediaRegistry {
             await upstream.body.cancel().catch(() => {})
             return null
           }
-          const sniffed = await sniffPlaylist(upstream.body)
+          const sniffed = await sniffHlsPlaylist(upstream.body, { signal: controller.signal, rejectAmbiguousPrefix: true })
           if (sniffed.playlist) {
             await sniffed.body.cancel().catch(() => {})
             return null
@@ -609,42 +606,16 @@ export class MediaRegistry {
   }
 }
 
-/** Inspect a bounded prefix; mislabeled binary streams must not hit the playlist body cap. */
-async function sniffPlaylist(body: ReadableStream<Uint8Array>): Promise<{ playlist: boolean; body: ReadableStream<Uint8Array> }> {
-  const reader = body.getReader()
-  const prefix: Uint8Array[] = []
-  let sample = Buffer.alloc(0)
-  let done = false
-  let playlist = false
-  try {
-    while (sample.length < 512) {
-      const chunk = await reader.read()
-      if (chunk.done) { done = true; break }
-      if (!chunk.value.byteLength) continue
-      prefix.push(chunk.value)
-      sample = Buffer.concat([sample, chunk.value.subarray(0, 512 - sample.length)])
-      const text = new TextDecoder().decode(sample).replace(/^\uFEFF/, '').trimStart()
-      if (text.startsWith('#EXTM3U')) { playlist = true; break }
-      if (text && !'#EXTM3U'.startsWith(text) && ![0xef, 0xbb].includes(sample.at(-1)!)) break
-    }
-  } catch (error) { await reader.cancel().catch(() => {}); throw error }
-  if (!playlist && sample.length >= 512 && '#EXTM3U'.startsWith(new TextDecoder().decode(sample).replace(/^\uFEFF/, '').trimStart())) {
-    await reader.cancel().catch(() => {})
-    throw new ProxyError('upstream-failed', '媒体响应头部超过可识别范围', 502)
+function hasHeader(headers: Record<string, string>, name: string): boolean {
+  const lower = name.toLowerCase()
+  return Object.keys(headers).some(key => key.toLowerCase() === lower)
+}
+
+function deleteHeader(headers: Record<string, string>, name: string): void {
+  const lower = name.toLowerCase()
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === lower) delete headers[key]
   }
-  let index = 0
-  return { playlist, body: new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      if (index < prefix.length) { controller.enqueue(prefix[index++]!); return }
-      if (done) { reader.releaseLock(); controller.close(); return }
-      try {
-        const next = await reader.read()
-        if (next.done) { done = true; reader.releaseLock(); controller.close() }
-        else controller.enqueue(next.value)
-      } catch (error) { controller.error(error) }
-    },
-    async cancel(reason) { await reader.cancel(reason).catch(() => {}) },
-  }) }
 }
 
 async function readBounded(body: ReadableStream<Uint8Array>, limit: number): Promise<Uint8Array<ArrayBuffer>> {

@@ -1,15 +1,14 @@
 import { metadataUserAgent } from '../appIdentity'
 import type { ProxyConfig } from '../config'
-import { diagnosticDetails } from '../errorDetails'
 import { FeatureApiError } from '../featureApiError'
 import { directNetwork } from '../networkPolicy'
 import { parseHuyaLiveSummary, type HuyaLiveSummary } from '../platforms/huya'
 import { parseTwitchChannel } from '../platforms/twitch'
 import { parseYouTubeUrl } from '../platforms/youtube'
-import { isProxyConnectFailure } from '../proxyDispatcher'
 import { PinnedDispatcherPool, safeFetch, type Resolver } from '../safeFetch'
+import { fetchLiquipediaJson } from './liquipediaFetch'
 import { DispatchTurns, LiquipediaRateLimit } from './liquipediaRateLimit'
-import { liquipediaConfig, object, readBody, readJson } from './metadataIo'
+import { object, readBody, readJson } from './metadataIo'
 import { channelLinksUrl, eventHuyaRooms } from './streamChannels'
 import { normalizeTournamentPath } from './tiers'
 import type { Cs2Match, Cs2Schedule, Cs2Team, HuyaOfficialLookupInput, HuyaOfficialMatch } from './types'
@@ -18,6 +17,8 @@ const LINKS_TTL_MS = 24 * 60 * 60_000
 const LINKS_RETRY_MS = 5 * 60_000
 const ROOM_TTL_MS = 45_000
 const LIVE_LIST_TTL_MS = 60_000
+const MAX_LINKS_CACHE_ENTRIES = 128
+const MAX_ROOM_CACHE_ENTRIES = 128
 const MAX_HUYA_PAGE_BYTES = 2 * 1_048_576
 const MAX_CANDIDATE_ROOMS = 6
 const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/
@@ -192,6 +193,8 @@ export interface HuyaOfficialMatcherOptions {
   request?: typeof fetch
   resolve?: Resolver
   now?: () => number
+  rateLimit?: LiquipediaRateLimit
+  turns?: DispatchTurns
 }
 
 export class HuyaOfficialStreamMatcher {
@@ -207,8 +210,8 @@ export class HuyaOfficialStreamMatcher {
 
   constructor(private readonly options: HuyaOfficialMatcherOptions) {
     this.now = options.now ?? Date.now
-    this.rateLimit = new LiquipediaRateLimit(options.userDataDir, this.now)
-    this.turns = new DispatchTurns(this.rateLimit)
+    this.rateLimit = options.rateLimit ?? new LiquipediaRateLimit(options.userDataDir, this.now)
+    this.turns = options.turns ?? new DispatchTurns(this.rateLimit)
   }
 
   async find(raw: unknown): Promise<HuyaOfficialMatch | null> {
@@ -243,9 +246,44 @@ export class HuyaOfficialStreamMatcher {
     }
   }
 
+  private rememberLinks(path: string, entry: { rooms: string[]; at: number; failed: boolean }): void {
+    this.linksCache.delete(path)
+    const now = this.now()
+    if (this.linksCache.size >= MAX_LINKS_CACHE_ENTRIES) {
+      for (const [key, item] of this.linksCache) {
+        const ttl = item.failed ? LINKS_RETRY_MS : LINKS_TTL_MS
+        if (now < item.at || now - item.at >= ttl) this.linksCache.delete(key)
+      }
+      while (this.linksCache.size >= MAX_LINKS_CACHE_ENTRIES) {
+        const oldest = this.linksCache.keys().next().value
+        if (oldest === undefined) break
+        this.linksCache.delete(oldest)
+      }
+    }
+    this.linksCache.set(path, entry)
+  }
+
+  private rememberRoom(room: string, entry: { summary: HuyaLiveSummary | null; at: number }): void {
+    this.roomCache.delete(room)
+    const now = this.now()
+    if (this.roomCache.size >= MAX_ROOM_CACHE_ENTRIES) {
+      for (const [key, item] of this.roomCache) {
+        if (now < item.at || now - item.at >= ROOM_TTL_MS) this.roomCache.delete(key)
+      }
+      while (this.roomCache.size >= MAX_ROOM_CACHE_ENTRIES) {
+        const oldest = this.roomCache.keys().next().value
+        if (oldest === undefined) break
+        this.roomCache.delete(oldest)
+      }
+    }
+    this.roomCache.set(room, entry)
+  }
+
   private async tournamentHuyaRooms(path: string): Promise<string[]> {
     const cached = this.linksCache.get(path), now = this.now()
     if (cached && now >= cached.at && now - cached.at < (cached.failed ? LINKS_RETRY_MS : LINKS_TTL_MS)) {
+      this.linksCache.delete(path)
+      this.linksCache.set(path, cached)
       return cached.rooms
     }
     const existing = this.linksFlights.get(path)
@@ -261,10 +299,10 @@ export class HuyaOfficialStreamMatcher {
         page = page.slice(0, slash)
       }
     })().then(rooms => {
-      this.linksCache.set(path, { rooms, at: this.now(), failed: false })
+      this.rememberLinks(path, { rooms, at: this.now(), failed: false })
       return rooms
     }, () => {
-      this.linksCache.set(path, { rooms: [], at: this.now(), failed: true })
+      this.rememberLinks(path, { rooms: [], at: this.now(), failed: true })
       return []
     }).finally(() => {
       this.linksFlights.delete(path)
@@ -274,63 +312,20 @@ export class HuyaOfficialStreamMatcher {
   }
 
   private async fetchLiquipediaJson(url: string): Promise<unknown> {
-    this.rateLimit.throwIfCooling()
-    const config = liquipediaConfig()
-    const transport = new AbortController()
-    const signal = AbortSignal.any([this.lifetime.signal, transport.signal])
-    const startTimer = () => setTimeout(() => transport.abort(new DOMException('Metadata request timed out', 'TimeoutError')), config.requestTimeoutMs)
-    let timer: ReturnType<typeof setTimeout> | undefined = startTimer()
-    let startedAt = this.now()
-    let slotReserved = false
-    try {
-      const result = await safeFetch(url, config, {
-        signal,
-        dispatcherPool: this.pool,
-        resolve: this.options.resolve,
-        headers: {
-          'User-Agent': metadataUserAgent(this.options.version),
-          'Accept-Encoding': 'gzip',
-          Accept: 'application/json',
-        },
-        fetchImpl: async (input, init) => {
-          if (!slotReserved) {
-            clearTimeout(timer)
-            timer = undefined
-            await this.turns.wait('tier', signal)
-            this.rateLimit.throwIfCooling()
-            slotReserved = true
-            timer = startTimer()
-          }
-          startedAt = this.now()
-          let response: Response
-          try {
-            response = await (this.options.request ?? fetch)(input, init)
-          } catch (error) {
-            if (!isProxyConnectFailure(error)) slotReserved = false
-            throw error
-          }
-          slotReserved = false
-          if (response.status === 429) {
-            await this.rateLimit.rateLimited(response.headers.get('retry-after'), signal, response.headers.get('date'))
-          }
-          return response
-        },
-      })
-      try {
-        const payload = await readJson(result.response)
-        this.rateLimit.succeeded(startedAt)
-        return payload
-      } catch (error) {
-        const upstream = diagnosticDetails(error).upstream
-        if (result.response.status !== 429 && upstream && typeof upstream === 'object' && !Array.isArray(upstream)
-          && (upstream.code === 'ratelimited' || upstream.code === 'rate-limited')) {
-          await this.rateLimit.rateLimited(result.response.headers.get('retry-after'), signal, result.response.headers.get('date'))
-        }
-        throw error
-      }
-    } finally {
-      clearTimeout(timer)
-    }
+    return fetchLiquipediaJson({
+      url,
+      userAgent: metadataUserAgent(this.options.version),
+      signal: this.lifetime.signal,
+      pool: this.pool,
+      rateLimit: this.rateLimit,
+      now: this.now,
+      request: this.options.request,
+      resolve: this.options.resolve,
+      reserveSlot: async activeSignal => {
+        await this.turns.wait('tier', activeSignal)
+        this.rateLimit.throwIfCooling()
+      },
+    })
   }
 
   private async cs2LiveListRooms(): Promise<string[]> {
@@ -343,7 +338,7 @@ export class HuyaOfficialStreamMatcher {
         fetchImpl: this.options.request,
         headers: { 'User-Agent': HUYA_UA, Referer: 'https://www.huya.com/', Accept: 'application/json' },
       })
-      const json = await readJson(response) as { data?: { datas?: Array<Record<string, unknown>> } }
+      const json = await readJson(response, undefined, signal) as { data?: { datas?: Array<Record<string, unknown>> } }
       const datas = Array.isArray(json?.data?.datas) ? json.data.datas : []
       const rooms = datas.slice(0, 60).flatMap(item => {
         const room = typeof item?.profileRoom === 'number' || typeof item?.profileRoom === 'string' ? String(item.profileRoom) : ''
@@ -362,7 +357,11 @@ export class HuyaOfficialStreamMatcher {
 
   private async inspectHuyaRoom(room: string): Promise<HuyaLiveSummary | null> {
     const now = this.now(), cached = this.roomCache.get(room)
-    if (cached && now - cached.at < ROOM_TTL_MS) return cached.summary
+    if (cached && now >= cached.at && now - cached.at < ROOM_TTL_MS) {
+      this.roomCache.delete(room)
+      this.roomCache.set(room, cached)
+      return cached.summary
+    }
     try {
       const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(8_000)])
       const { response } = await safeFetch(`https://www.huya.com/${encodeURIComponent(room)}`, huyaPolicy, {
@@ -370,10 +369,10 @@ export class HuyaOfficialStreamMatcher {
         fetchImpl: this.options.request,
         headers: { 'User-Agent': HUYA_UA, Referer: 'https://www.huya.com/' },
       })
-      if (!response.ok) { this.roomCache.set(room, { summary: null, at: this.now() }); return null }
-      const html = (await readBody(response, MAX_HUYA_PAGE_BYTES)).toString('utf8')
+      if (!response.ok) { this.rememberRoom(room, { summary: null, at: this.now() }); return null }
+      const html = (await readBody(response, MAX_HUYA_PAGE_BYTES, signal)).toString('utf8')
       const summary = parseHuyaLiveSummary(html, room)
-      this.roomCache.set(room, { summary, at: this.now() })
+      this.rememberRoom(room, { summary, at: this.now() })
       return summary
     } catch {
       return null

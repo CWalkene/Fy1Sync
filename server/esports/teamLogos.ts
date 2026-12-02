@@ -229,10 +229,32 @@ function takeNext(line: Waiter[]): Waiter | undefined {
 }
 /** True while a download that ranks above `rank` is waiting for the slot. */
 function outranked(rank: number): boolean { return foreground.some(waiter => waiter.priority() < rank) }
-async function slot<T>(low: boolean, priority: () => number, run: () => Promise<T>): Promise<T> {
-  if (active) await new Promise<void>(resume => (low ? background : foreground).push({ priority, order: ++order, resume }))
-  else active = true
-  try { return await run() }
+async function slot<T>(low: boolean, priority: () => number, signal: AbortSignal, run: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted()
+  if (active) {
+    const line = low ? background : foreground
+    await new Promise<void>((resolve, reject) => {
+      const waiter: Waiter = {
+        priority,
+        order: ++order,
+        resume: () => {
+          signal.removeEventListener('abort', onAbort)
+          resolve()
+        },
+      }
+      const onAbort = () => {
+        const index = line.indexOf(waiter)
+        if (index >= 0) line.splice(index, 1)
+        reject(signal.reason)
+      }
+      line.push(waiter)
+      signal.addEventListener('abort', onAbort, { once: true })
+      if (signal.aborted) onAbort()
+    })
+  } else {
+    active = true
+  }
+  try { signal.throwIfAborted(); return await run() }
   finally { const next = takeNext(foreground) ?? takeNext(background); if (next) next.resume(); else active = false }
 }
 class YieldRefresh extends Error {}
@@ -400,7 +422,7 @@ export class TeamLogoCache {
     while (!this.lifetime.signal.aborted) {
       if (low && !this.activePaths.has(path)) return
       try {
-        await slot(low, () => this.rank(path), async () => {
+        await slot(low, () => this.rank(path), this.lifetime.signal, async () => {
           if (this.lifetime.signal.aborted || (low && !this.activePaths.has(path))) return
           if (!low && this.read(key)) return
           // Wait out the shared quota holding the slot, but step aside if a crest the viewer
@@ -496,7 +518,8 @@ export class TeamLogoCache {
       }).catch(error => { throw quotaError ?? error })
       if (response.status === 429) {
         await response.body?.cancel().catch(() => {})
-        throw new TemporaryLogo(Math.max(0, (this.rateLimit.cooldown()?.until ?? this.now()) - this.now()))
+        this.rateLimit.throwIfCooling()
+        throw new LiquipediaCoolingDown({ at: this.now(), until: this.now(), count: 1 })
       }
       if (response.status === 408 || response.status >= 500) {
         await response.body?.cancel().catch(() => {})

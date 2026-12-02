@@ -142,8 +142,9 @@ export function createPeerSyncSocket(raw: string, options: PeerSyncSocketOptions
 
   void (async () => {
     if (loopback) {
-      await openWithDispatcher(undefined)
-      return
+      const err = await openWithDispatcher(undefined)
+      if (stopped || opened) return
+      throw err instanceof Error ? err : new Error('对时连接建立失败')
     }
     const routes = routeCandidates(await network.route(url.href))
     if (stopped) return
@@ -167,7 +168,7 @@ export function createPeerSyncSocket(raw: string, options: PeerSyncSocketOptions
       if (stopped) return
       if (!check.ok) throw new Error('对时服务地址校验失败')
       dispatcher = route.kind === 'direct'
-        ? createPinnedDispatcher(host, check.addresses)
+        ? createPinnedDispatcher(host, check.addresses, timeoutMs)
         : createProxyDispatcher(route, timeoutMs)
       if (stopped) { release(); return }
       const err = await openWithDispatcher(dispatcher)

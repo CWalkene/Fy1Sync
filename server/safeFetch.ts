@@ -35,6 +35,7 @@ export type UrlCheck =
 const ALLOWED_PROTOCOLS = new Set(['http:', 'https:'])
 const STANDARD_PORTS = new Set(['', '80', '443'])
 const MAX_DNS_ADDRESSES = 64
+const HARD_MAX_REDIRECTS = 32
 
 export type Resolver = (hostname: string) => Promise<string[]>
 
@@ -272,7 +273,7 @@ export async function safeFetch(
   }
   const timeoutMs = media?.requestTimeoutMs ?? config.requestTimeoutMs
   const signal = options.signal ? network.signal ? AbortSignal.any([options.signal, network.signal]) : options.signal : timeoutSignal(timeoutMs, network.signal)
-  const maxRedirects = media ? media.maxRedirects || Infinity : config.maxRedirects
+  const maxRedirects = media ? (media.maxRedirects > 0 ? media.maxRedirects : HARD_MAX_REDIRECTS) : config.maxRedirects
   const access = isMedia ? options.mediaAccess ?? mediaEntry(target) : undefined
   const visited = new Set<string>()
   const leftOrigins = new Set<string>()

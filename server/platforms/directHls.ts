@@ -12,7 +12,8 @@ import { httpErrorDetails } from '../httpError'
 import { mediaChild, mediaEntry, type MediaAccess } from '../mediaAccess'
 import { httpFailure, StreamFailureError } from '../networkFailure'
 import type { NetworkContext } from '../networkPolicy'
-import { timeoutSignal } from '../mediaNetworkOptions'
+import { effectiveTimeoutMs, timeoutSignal } from '../mediaNetworkOptions'
+import { sniffHlsPlaylist } from '../hlsSniff'
 import { readPlatformText } from '../platformResponse'
 import { safeFetch } from '../safeFetch'
 import type { QualityOption, ResolvedStream } from './types'
@@ -194,7 +195,7 @@ export async function inspectDirectHlsStream(
   network: NetworkContext,
   fetchImpl?: typeof fetch,
 ): Promise<ResolvedStream> {
-  const signal = timeoutSignal(network.media?.requestTimeoutMs ?? proxy.requestTimeoutMs, network.signal)
+  const signal = timeoutSignal(effectiveTimeoutMs(network.media?.requestTimeoutMs, proxy.requestTimeoutMs), network.signal)
   const entryAccess: MediaAccess = stream.mediaAccess ?? mediaEntry(stream.url)
   const { response, finalUrl } = await safeFetch(stream.url, mediaRequestPolicy(proxy), {
     signal,
@@ -208,71 +209,36 @@ export async function inspectDirectHlsStream(
   }
 
   // Peek prefix first so a mislabelled continuous binary stream (e.g. FLV behind .m3u8) is not read to 2 MiB.
-  const reader = response.body?.getReader()
-  if (!reader) return { ...stream, mediaAccess: entryAccess }
+  if (!response.body) return { ...stream, mediaAccess: entryAccess }
 
-  const chunks: Uint8Array[] = []
-  let prefixLength = 0
-  let isPlaylist = false
-  let streamDone = false
-  try {
-    while (prefixLength < 512) {
-      signal.throwIfAborted()
-      const next = await reader.read()
-      if (next.done) { streamDone = true; break }
-      if (!next.value.byteLength) continue
-      chunks.push(next.value)
-      prefixLength += next.value.byteLength
-      const sample = Buffer.concat(chunks).subarray(0, Math.min(512, prefixLength))
-      const text = new TextDecoder().decode(sample).replace(/^\uFEFF/, '').trimStart()
-      if (text.startsWith('#EXTM3U')) { isPlaylist = true; break }
-      if (text && !'#EXTM3U'.startsWith(text) && ![0xef, 0xbb].includes(sample.at(-1)!)) break
-    }
-    if (!isPlaylist) {
-      await reader.cancel().catch(() => {})
-      reader.releaseLock()
-      return { ...stream, kind: 'progressive', mediaAccess: entryAccess }
-    }
-    const replay = new ReadableStream<Uint8Array>({
-      async pull(controller) {
-        if (chunks.length > 0) { controller.enqueue(chunks.shift()!); return }
-        if (streamDone) { reader.releaseLock(); controller.close(); return }
-        try {
-          const next = await reader.read()
-          if (next.done) { streamDone = true; reader.releaseLock(); controller.close() }
-          else controller.enqueue(next.value)
-        } catch (error) { controller.error(error) }
-      },
-      async cancel(reason) { await reader.cancel(reason).catch(() => {}) },
-    })
-    const body = await readPlatformText(new Response(replay), signal)
-    const variants = parseDirectHlsMaster(body, finalUrl)
-    if (!variants) {
-      return { ...stream, mediaAccess: entryAccess }
-    }
-    const selected = (!quality || quality === 'auto'
-      ? variants[0]
-      : variants.find(item => item.id === quality)) ?? variants[0]!
-    const notes = [...(stream.notes ?? [])]
-    if (quality && quality !== 'auto' && selected.id !== quality) {
-      notes.push(`所选画质不可用，已切换为 ${selected.label}`)
-    }
-    const qualities: QualityOption[] = variants.map(variant => ({
-      id: variant.id,
-      label: variant.label,
-      ...(variant.height ? { height: variant.height } : {}),
-      ...(variant.fps ? { fps: variant.fps } : {}),
-    }))
-    return {
-      ...stream,
-      url: selected.url,
-      mediaAccess: mediaChild(entryAccess),
-      ...(qualities.length > 1 ? { qualities, quality: selected.id } : { quality: selected.id }),
-      notes,
-    }
-  } catch (error) {
-    await reader.cancel().catch(() => {})
-    try { reader.releaseLock() } catch { /* Already released by replay stream. */ }
-    throw error
+  const sniffed = await sniffHlsPlaylist(response.body, { signal })
+  if (!sniffed.playlist) {
+    await sniffed.body.cancel().catch(() => {})
+    return { ...stream, kind: 'progressive', mediaAccess: entryAccess }
+  }
+  const body = await readPlatformText(new Response(sniffed.body), signal)
+  const variants = parseDirectHlsMaster(body, finalUrl)
+  if (!variants) {
+    return { ...stream, mediaAccess: entryAccess }
+  }
+  const selected = (!quality || quality === 'auto'
+    ? variants[0]
+    : variants.find(item => item.id === quality)) ?? variants[0]!
+  const notes = [...(stream.notes ?? [])]
+  if (quality && quality !== 'auto' && selected.id !== quality) {
+    notes.push(`所选画质不可用，已切换为 ${selected.label}`)
+  }
+  const qualities: QualityOption[] = variants.map(variant => ({
+    id: variant.id,
+    label: variant.label,
+    ...(variant.height ? { height: variant.height } : {}),
+    ...(variant.fps ? { fps: variant.fps } : {}),
+  }))
+  return {
+    ...stream,
+    url: selected.url,
+    mediaAccess: mediaChild(entryAccess),
+    ...(qualities.length > 1 ? { qualities, quality: selected.id } : { quality: selected.id }),
+    notes,
   }
 }

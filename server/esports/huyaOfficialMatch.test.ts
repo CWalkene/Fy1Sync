@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { HuyaOfficialStreamMatcher, huyaOfficialLookupArguments, titleMatchesTeam } from './huyaOfficialMatch'
+import { DispatchTurns, LiquipediaRateLimit } from './liquipediaRateLimit'
 import { eventHuyaRooms } from './streamChannels'
 import type { Cs2Schedule } from './types'
 
@@ -194,6 +195,32 @@ describe('Huya official tournament stream matching', () => {
       const second = await matcher.find({ platform: 'youtube', input: 'https://www.youtube.com/watch?v=mainVideo11', channel: 'mainVideo11' })
       expect(second).toBeNull()
       expect(lpCalls).toBe(1)
+    } finally {
+      await matcher.dispose()
+    }
+  })
+
+  it('accepts injected shared LiquipediaRateLimit and DispatchTurns instances', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'fy1sync-huya-match-shared-'))
+    roots.push(root)
+    const now = Date.parse('2026-11-20T12:00:00Z')
+    const rateLimit = new LiquipediaRateLimit(root, () => now)
+    const turns = new DispatchTurns(rateLimit)
+    await rateLimit.rateLimited('60', new AbortController().signal)
+    const request = vi.fn<typeof fetch>()
+    const matcher = new HuyaOfficialStreamMatcher({
+      userDataDir: root,
+      version: '0.5.1',
+      getSchedule: async () => sampleSchedule(now),
+      request,
+      resolve: async () => ['93.184.216.34'],
+      now: () => now,
+      rateLimit,
+      turns,
+    })
+    try {
+      expect(await matcher.find({ platform: 'youtube', input: 'https://www.youtube.com/watch?v=mainVideo11', channel: 'mainVideo11' })).toBeNull()
+      expect(request.mock.calls.some(([input]) => String(input).includes('liquipedia.net'))).toBe(false)
     } finally {
       await matcher.dispose()
     }

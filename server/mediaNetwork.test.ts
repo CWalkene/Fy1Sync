@@ -124,6 +124,14 @@ describe('user-owned playback networking', () => {
     const redirect = async () => new Response(null, { status: 302, headers: { location: 'http://other.internal/loop' } })
     await expect(safeFetch('http://other.internal/loop', mediaRequestPolicy(config), { ...options, fetchImpl: redirect }))
       .rejects.toMatchObject({ reason: 'too-many-redirects' })
+    let dynamicHop = 0
+    const dynamicLoop: typeof fetch = async () => new Response(null, {
+      status: 302,
+      headers: { location: `http://other.internal/loop?n=${++dynamicHop}` },
+    })
+    await expect(safeFetch('http://other.internal/loop?n=0', mediaRequestPolicy(config), { ...options, fetchImpl: dynamicLoop }))
+      .rejects.toMatchObject({ reason: 'too-many-redirects' })
+    expect(dynamicHop).toBe(33)
     await expect(safeFetch('http://fixture.internal/start', mediaRequestPolicy(config), { ...options, network: { route: context().route }, fetchImpl: redirect, headers: { Cookie: 'synthetic=1' } }))
       .rejects.toMatchObject({ reason: 'cross-origin-credentials' })
   })

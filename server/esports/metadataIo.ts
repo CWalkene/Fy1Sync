@@ -26,13 +26,30 @@ export function atomicJson(directory: string, name: string, value: unknown): voi
   } finally { try { unlinkSync(temporary) } catch { /* Already renamed, or never created. */ } }
 }
 
-export async function readBody(response: Response, limit: number): Promise<Buffer> {
+export async function readBody(response: Response, limit: number, signal?: AbortSignal): Promise<Buffer> {
   if (!response.body) throw new Error('Missing metadata response body')
   const reader = response.body.getReader(), chunks: Uint8Array[] = []
   let length = 0
+  const readNext = (): Promise<ReadableStreamReadResult<Uint8Array>> => {
+    if (!signal) return reader.read()
+    if (signal.aborted) return Promise.reject(signal.reason)
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        void reader.cancel(signal.reason).catch(() => {})
+        reject(signal.reason)
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+      reader.read().then(
+        value => { signal.removeEventListener('abort', onAbort); resolve(value) },
+        error => { signal.removeEventListener('abort', onAbort); reject(error) },
+      )
+    })
+  }
   try {
     for (;;) {
-      const part = await reader.read()
+      signal?.throwIfAborted()
+      const part = await readNext()
+      signal?.throwIfAborted()
       if (part.done) break
       length += part.value.byteLength
       if (length > limit) throw new Error('Metadata response too large')
@@ -43,12 +60,12 @@ export async function readBody(response: Response, limit: number): Promise<Buffe
   finally { reader.releaseLock() }
 }
 
-export async function readJson(response: Response, limit = MAX_BODY_BYTES): Promise<unknown> {
+export async function readJson(response: Response, limit = MAX_BODY_BYTES, signal?: AbortSignal): Promise<unknown> {
   if (response.status !== 200 || response.redirected || !response.body) {
     const detail = await httpErrorDetails(response)
     throw Object.assign(new Error('Metadata response unavailable'), detail)
   }
-  const payload: unknown = JSON.parse((await readBody(response, limit)).toString('utf8'))
+  const payload: unknown = JSON.parse((await readBody(response, limit, signal)).toString('utf8'))
   if (object(payload) && payload.error) throw Object.assign(new Error('Metadata API returned an error'), { upstream: diagnosticDetails(payload.error) })
   return payload
 }

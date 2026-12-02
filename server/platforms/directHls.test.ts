@@ -92,6 +92,22 @@ describe('parseDirectHlsMaster', () => {
     expect(stream.kind).toBe('progressive')
     expect(cancel).toHaveBeenCalledOnce()
   })
+
+  it('cancels a stalled HLS sniff reader on timeout even when media.requestTimeoutMs is 0', async () => {
+    const cancel = vi.fn()
+    const fetchImpl: typeof fetch = async () => new Response(new ReadableStream({
+      start() { /* Never enqueue or close. */ },
+      cancel,
+    }))
+    await expect(inspectDirectHlsStream(
+      { platform: 'direct', url: 'https://cdn.example/stalled.m3u8', kind: 'hls', label: 'cdn.example', channel: 'cdn.example', requiresProxy: false },
+      undefined,
+      { ...resolveConfig({}).proxy, requestTimeoutMs: 40 },
+      { route: async () => ({ kind: 'direct' }), media: { ...DEFAULT_MEDIA_NETWORK, requestTimeoutMs: 0 } },
+      fetchImpl,
+    )).rejects.toThrow()
+    expect(cancel).toHaveBeenCalledOnce()
+  })
 })
 
 describe('direct live stream acquisition, headers, fMP4 muxing, and boundaries', () => {

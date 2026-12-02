@@ -1,22 +1,19 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { inflateSync, brotliDecompressSync } from 'node:zlib'
 import { bilibiliId, bilibiliRoomNumber, parseJsonPreservingUnsafeIntegers } from '../../src/core/bilibiliMetadata'
+import { deriveBilibiliWbiKey, signBilibili } from '../bilibili/wbi'
 import {
   bilibiliObject, fetchBilibiliWebData, readBilibiliRoomIdentity, type BilibiliCookieHeader,
 } from '../platforms/bilibiliWeb'
 import { parseBilibiliRoomEvent, type BilibiliChatMessage, type BilibiliRoomSignal } from './bilibiliEvents'
 import type { DanmakuState, WebSocketLike } from './types'
 
-const MIXIN = [46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52]
+export { signBilibili }
+
 const DANMAKU_INFO = 'https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo'
 const PACKET_BUDGET = 4 * 1024 * 1024
 const RECENT_ID_LIMIT = 512
-
-export function signBilibili(params: Record<string, string>, key: string): string {
-  const query = Object.keys(params).sort().map(name =>
-    `${encodeURIComponent(name)}=${encodeURIComponent(params[name]!.replace(/[!'()*]/g, ''))}`).join('&')
-  return `${query}&w_rid=${createHash('md5').update(query + key).digest('hex')}`
-}
+const STABLE_CONNECTION_MS = 30_000
 
 export type BilibiliRoom = { room: string; token: string; endpoint: string; uid: number; uidRaw?: string; buvid: string }
 export type BilibiliDeps = {
@@ -54,10 +51,8 @@ export async function resolveBilibiliDanmaku(room: string, cookieHeader?: Bilibi
     allowAnonymousNav: true,
     ...(cookie ? { cookieHeader: async () => cookie } : {}),
   })
-  const keys = bilibiliObject(nav.wbi_img)
-  const seed = [keys.img_url, keys.sub_url].map(url => typeof url === 'string' ? url.split('/').pop()!.split('.')[0] : '').join('')
-  if (!/^[0-9a-f]{64}$/i.test(seed)) throw new Error('无法获取哔哩哔哩弹幕签名')
-  const key = MIXIN.map(index => seed[index]).join('').slice(0, 32)
+  const key = deriveBilibiliWbiKey(nav.wbi_img)
+  if (!key) throw new Error('无法获取哔哩哔哩弹幕签名')
   const query = signBilibili({ id: identity.room, type: '0', web_location: '444.8', wts: String(Math.floor(Date.now() / 1000)) }, key)
   // If SESSDATA is absent or expired, nav.isLogin is not true: request a guest token and handshake with uid: 0
   // so a stale DedeUserID cookie never triggers an endless auth-rejection reconnect loop.
@@ -129,6 +124,7 @@ export class BilibiliDanmakuClient {
   private retry?: ReturnType<typeof setTimeout>
   private heartbeat?: ReturnType<typeof setInterval>
   private watchdog?: ReturnType<typeof setTimeout>
+  private openedAt: number | null = null
   private attempts = 0
   private forceGuestUid = false
   private readonly seen = new Set<string>()
@@ -182,18 +178,20 @@ export class BilibiliDanmakuClient {
                   this.reconnect()
                   return
                 }
-                this.attempts = 0
+                this.openedAt = receivedAt
                 this.mark('connected')
                 if (session.signal.aborted) return
                 this.alive()
                 beat()
                 if (!session.signal.aborted) this.heartbeat = setInterval(beat, 30_000)
               } else if (op === 3 && this.state === 'connected') {
+                this.markStable(receivedAt)
                 this.alive()
                 if (body.length >= 4) this.events.onSignal?.({
                   platform: 'bilibili', kind: 'popularity', room: `bilibili:${meta.room}`, receivedAt, count: body.readUInt32BE(0),
                 })
               } else if (op === 5 && this.state === 'connected') {
+                this.markStable(receivedAt)
                 this.observe(parseBilibiliRoomEvent(parseJsonPreservingUnsafeIntegers(body.toString()), meta.room, receivedAt))
               }
             } catch { return }
@@ -244,6 +242,11 @@ export class BilibiliDanmakuClient {
     this.events.onState(state, detail)
   }
 
+  private markStable(now: number): void {
+    // Only reset reconnect backoff after a stable interval so rapid auth/drop loops keep backing off.
+    if (this.openedAt !== null && now - this.openedAt >= STABLE_CONNECTION_MS) this.attempts = 0
+  }
+
   private alive(): void {
     clearTimeout(this.watchdog)
     this.watchdog = setTimeout(() => this.reconnect(), 75_000)
@@ -252,6 +255,7 @@ export class BilibiliDanmakuClient {
   private teardown(): void {
     this.session?.abort()
     this.session = undefined
+    this.openedAt = null
     clearTimeout(this.retry)
     clearTimeout(this.watchdog)
     clearInterval(this.heartbeat)

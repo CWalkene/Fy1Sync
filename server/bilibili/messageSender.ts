@@ -5,7 +5,7 @@ import { httpErrorDetails } from '../httpError'
 import { networkContext, routeCandidates, type NetworkContext } from '../networkPolicy'
 import { safeFetch } from '../safeFetch'
 import { abortable, cancelBody, cancelled, MAX_RESPONSE_BYTES } from '../douyu/actionHttp'
-import { signBilibili } from '../danmaku/bilibiliClient'
+import { deriveBilibiliWbiKey, signBilibili } from './wbi'
 import { bilibiliId, bilibiliRoomNumber, parseJsonPreservingUnsafeIntegers } from '../../src/core/bilibiliMetadata'
 import {
   BILIBILI_MESSAGE_DEFAULT_LIMIT,
@@ -27,13 +27,13 @@ const LIVE_ORIGIN = 'https://live.bilibili.com'
 const NAV_URL = 'https://api.bilibili.com/x/web-interface/nav'
 const ROOM_USER_INFO_URL = 'https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByUser'
 const SEND_URL = 'https://api.live.bilibili.com/msg/send'
-const MIXIN = [46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52]
 const TIMEOUT_MS = 15_000
 const STATE_CACHE_MS = 15_000
 const STATE_FAILURE_CACHE_MS = 2_500
 const ROOM_LIMIT_CACHE_MS = 5 * 60_000
 const MAX_OUTBOUND_COOKIE_HEADER_BYTES = 8_192
 const MAX_ROOM_COOLDOWNS = 64
+const MAX_ROOM_LIMITS = 64
 const UNCERTAIN = '未能确认发送结果。请先到官方直播间核对，不要重复发送。'
 const DEFAULT_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
 const PRIORITY_OUTBOUND_COOKIES = [
@@ -149,15 +149,6 @@ function sanitizeNickname(value: unknown): string | undefined {
   return clean || undefined
 }
 
-function extractWbiKey(navData: Record<string, unknown>): string | undefined {
-  const wbi = record(navData.wbi_img)
-  const seed = [wbi.img_url, wbi.sub_url]
-    .map(url => typeof url === 'string' ? url.split('/').pop()!.split('.')[0] : '')
-    .join('')
-  if (!/^[0-9a-f]{64}$/i.test(seed)) return undefined
-  return MIXIN.map(index => seed[index]).join('').slice(0, 32)
-}
-
 function parseModeInfoMessageId(data: Record<string, unknown>): string | undefined {
   const modeInfo = record(data.mode_info)
   let extra: Record<string, unknown> = {}
@@ -269,6 +260,22 @@ export class BilibiliMessageSender {
     this.roomCooldowns.delete(roomId)
   }
 
+  private setRoomLimit(roomId: string, entry: { revision: number; authentication: string; expiresAt: number; length: number }): void {
+    const currentNow = this.now()
+    this.roomLimits.delete(roomId)
+    if (this.roomLimits.size >= MAX_ROOM_LIMITS) {
+      for (const [key, item] of this.roomLimits) {
+        if (item.expiresAt <= currentNow) this.roomLimits.delete(key)
+      }
+      while (this.roomLimits.size >= MAX_ROOM_LIMITS) {
+        const oldest = this.roomLimits.keys().next().value
+        if (oldest === undefined) break
+        this.roomLimits.delete(oldest)
+      }
+    }
+    this.roomLimits.set(roomId, entry)
+  }
+
   private signal(parent?: AbortSignal): AbortSignal {
     return AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(TIMEOUT_MS), ...(parent ? [parent] : [])])
   }
@@ -367,7 +374,7 @@ export class BilibiliMessageSender {
         status: 'authenticated',
         uid,
         nickname: sanitizeNickname(data.uname),
-        wbiKey: extractWbiKey(data),
+        wbiKey: deriveBilibiliWbiKey(data.wbi_img),
       }
     }
     return {
@@ -414,7 +421,7 @@ export class BilibiliMessageSender {
       const rawLength = danmu.length
       if (typeof rawLength === 'number' && Number.isSafeInteger(rawLength) && rawLength > 0 && rawLength <= BILIBILI_MESSAGE_HARD_LIMIT) {
         if (revision === this.revision && !signal.aborted) {
-          this.roomLimits.set(roomId, {
+          this.setRoomLimit(roomId, {
             revision,
             authentication: authKey,
             expiresAt: this.now() + ROOM_LIMIT_CACHE_MS,
@@ -701,14 +708,15 @@ export class BilibiliMessageSender {
       }
 
       const cachedLimit = this.roomLimits.get(roomId)
-      const effectiveLimit = cachedLimit
+      const hasFreshLimit = Boolean(
+        cachedLimit
         && cachedLimit.revision === revision
         && cachedLimit.authentication === authKey
-        && this.now() < cachedLimit.expiresAt
-        ? cachedLimit.length
-        : BILIBILI_MESSAGE_DEFAULT_LIMIT
-      if (!isEmote && bilibiliMessageCodePointLength(text) > effectiveLimit) {
-        return outcome('failed', `弹幕超过当前直播间字数上限（最多 ${effectiveLimit} 字），未发送弹幕。`)
+        && this.now() < cachedLimit.expiresAt,
+      )
+      const textLength = isEmote ? 0 : bilibiliMessageCodePointLength(text)
+      if (!isEmote && hasFreshLimit && textLength > cachedLimit!.length) {
+        return outcome('failed', `弹幕超过当前直播间字数上限（最多 ${cachedLimit!.length} 字），未发送弹幕。`)
       }
 
       const identity = await this.readNav(navHeader, signal)
@@ -721,6 +729,15 @@ export class BilibiliMessageSender {
       }
       if (identity.uid !== input.expectedUid) {
         return outcome('waiting-user', '哔哩哔哩发送账号已变化，请刷新账号状态。未发送弹幕。')
+      }
+
+      if (!isEmote && !hasFreshLimit && textLength > BILIBILI_MESSAGE_DEFAULT_LIMIT) {
+        const resolvedLimit = await this.readRoomLimit(roomId, sendHeader, authKey, revision, identity.wbiKey, signal, false)
+        check()
+        const effectiveLimit = resolvedLimit ?? BILIBILI_MESSAGE_DEFAULT_LIMIT
+        if (textLength > effectiveLimit) {
+          return outcome('failed', `弹幕超过当前直播间字数上限（最多 ${effectiveLimit} 字），未发送弹幕。`)
+        }
       }
 
       const [latestSendHeader, latestNavHeader] = await Promise.all([

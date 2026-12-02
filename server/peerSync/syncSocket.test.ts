@@ -40,4 +40,18 @@ describe('syncSocket', () => {
     expect(JSON.parse(welcome).type).toBe('welcome')
     socket.close()
   })
+
+  it('emits error and close promptly when a loopback connection fails to open', async () => {
+    const server = new SyncRelayServer()
+    const { port } = await server.start('127.0.0.1', 0)
+    await server.dispose()
+
+    const socket = createPeerSyncSocket(`ws://127.0.0.1:${port}${SYNC_WS_PATH}`, { offlineE2e: true, timeoutMs: 10_000 })
+    const events: string[] = []
+    await new Promise<void>(resolve => {
+      socket.addEventListener('error', () => events.push('error'))
+      socket.addEventListener('close', () => { events.push('close'); resolve() })
+    })
+    expect(events).toEqual(['error', 'close'])
+  })
 })

@@ -170,3 +170,49 @@ it('switches to uid=0 on reconnect when authenticated WS op=8 rejects a stale ui
   expect(secondAuth.uid).toBe(0)
   client.close()
 })
+
+it('keeps backing off across quick auth-and-drop cycles and resets attempts only after 30s of stable traffic', async () => {
+  vi.useFakeTimers()
+  let now = bilibiliReplayAt
+  const sockets: Array<ReturnType<typeof fakeSocket>> = []
+  const resolveRoom = vi.fn(async () => ({ room: bilibiliReplayRoom, token: 'tok', uid: 0, buvid: 'visitor', endpoint: 'wss://x.chat.bilibili.com/sub' }))
+  const client = new BilibiliDanmakuClient('6', { onMessage: vi.fn(), onState: vi.fn() }, {
+    resolveRoom,
+    createSocket: () => { const s = fakeSocket(); sockets.push(s); return s.socket },
+    now: () => now,
+  })
+  try {
+    client.connect()
+    await vi.advanceTimersByTimeAsync(0)
+    sockets[0]!.emit('open')
+    sockets[0]!.emit('message', { data: bilibiliPacket(8, JSON.stringify({ code: 0 })) })
+    now += 5_000
+    sockets[0]!.emit('close')
+    // Attempt 1 waits 1000ms
+    await vi.advanceTimersByTimeAsync(999)
+    expect(sockets).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(sockets).toHaveLength(2)
+
+    sockets[1]!.emit('open')
+    sockets[1]!.emit('message', { data: bilibiliPacket(8, JSON.stringify({ code: 0 })) })
+    now += 5_000
+    sockets[1]!.emit('close')
+    // Attempt 2 must back off to 2000ms (not reset to 1000ms on auth success)
+    await vi.advanceTimersByTimeAsync(1_999)
+    expect(sockets).toHaveLength(2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(sockets).toHaveLength(3)
+
+    sockets[2]!.emit('open')
+    sockets[2]!.emit('message', { data: bilibiliPacket(8, JSON.stringify({ code: 0 })) })
+    now += 30_000
+    sockets[2]!.emit('message', { data: bilibiliPacket(3, 'heat') })
+    sockets[2]!.emit('close')
+    // After 30s + heartbeat reply, attempts reset so next reconnect waits only 1000ms
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(sockets).toHaveLength(4)
+  } finally {
+    client.close()
+  }
+})

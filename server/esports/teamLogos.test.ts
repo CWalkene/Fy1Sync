@@ -393,7 +393,7 @@ describe('team logo disk and network cache', () => {
     } finally { vi.useRealTimers() }
   })
 
-  it('honors Retry-After without retrying validation failures', async () => {
+  it('records Retry-After cooldown on 429 and stops immediately without holding a retry timer', async () => {
     vi.useFakeTimers(); vi.setSystemTime(now)
     const request = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(new Response(null, { status: 429, headers: { 'retry-after': '60' } }))
@@ -401,6 +401,7 @@ describe('team logo disk and network cache', () => {
     const cache = create(request)
     try {
       cache.get(path); await vi.advanceTimersByTimeAsync(0)
+      await cache.idle()
       const shared = new LiquipediaRateLimit(root, () => now)
       expect(shared.cooldown()?.until).toBe(now + 60_000)
       expect(shared.reserve(true)).toBe(false)
@@ -408,10 +409,34 @@ describe('team logo disk and network cache', () => {
       await another.ensure(path.replace('48px', '64px'))
       expect(request).toHaveBeenCalledTimes(1)
       now += 59_999; await vi.advanceTimersByTimeAsync(59_999)
+      await cache.ensure(path)
       expect(request).toHaveBeenCalledTimes(1)
-      now++; await vi.advanceTimersByTimeAsync(1); await cache.idle()
+      now++; await vi.advanceTimersByTimeAsync(1)
+      await cache.ensure(path)
       expect(request).toHaveBeenCalledTimes(2)
       expect(cache.get(path)).toContain('?v=')
     } finally { vi.useRealTimers() }
+  })
+
+  it('removes aborted waiters from the download slot queue immediately on dispose', async () => {
+    let releaseFirst = () => {}
+    const firstStarted = new Promise<void>(resolve => {
+      releaseFirst = resolve
+    })
+    let unblockFirst = () => {}
+    const firstDone = new Promise<void>(resolve => { unblockFirst = resolve })
+    const request = vi.fn<typeof fetch>()
+      .mockImplementationOnce(async () => { releaseFirst(); await firstDone; return image() })
+      .mockResolvedValue(image())
+    const holder = create(request)
+    const waiter = create(request)
+    holder.get('/commons/images/a/a1/Holder_allmode.png')
+    await firstStarted
+    const queued = waiter.ensure('/commons/images/b/b2/Waiter_allmode.png')
+    await waiter.dispose()
+    await queued
+    unblockFirst()
+    await holder.idle()
+    expect(request).toHaveBeenCalledTimes(1)
   })
 })

@@ -95,6 +95,10 @@ export function mediaTlsPolicy(media: Readonly<MediaNetworkOptions> | undefined,
     verifyProxyTls: rule?.verifyProxyTls ?? (credentialed || media?.verifyProxyTls !== false) }
 }
 
+export function effectiveTimeoutMs(configured: number | undefined, fallback: number): number {
+  return configured !== undefined && configured > 0 ? configured : fallback
+}
+
 export function timeoutSignal(milliseconds: number, owner?: AbortSignal): AbortSignal {
   const timeout = milliseconds > 0 ? AbortSignal.timeout(milliseconds) : undefined
   return owner && timeout ? AbortSignal.any([owner, timeout]) : owner ?? timeout ?? new AbortController().signal

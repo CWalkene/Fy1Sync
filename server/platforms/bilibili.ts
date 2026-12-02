@@ -181,10 +181,21 @@ function hlsRenditions(payload: PlayInfoResponse, requested: number, lineAttempt
   const candidates = streams.filter(stream => stream.protocol_name === 'http_hls').flatMap(stream =>
     (stream.format ?? []).filter(format => format.format_name === 'fmp4' || format.format_name === 'ts').flatMap(format =>
       (format.codec ?? []).filter(codec => codec.codec_name === 'avc' || codec.codec_name === 'hevc').flatMap(codec => {
-        const infos = (codec.url_info ?? []).filter(item => item.host)
-        if (!codec.base_url || infos.length === 0) return []
-        const info = infos[lineAttempt % infos.length]!
-        return [{ url: `${info.host}${codec.base_url}${info.extra ?? ''}`, codec, format: format.format_name }]
+        if (!codec.base_url) return []
+        const urls = (codec.url_info ?? []).flatMap(item => {
+          if (typeof item.host !== 'string' || !item.host) return []
+          const raw = `${item.host}${codec.base_url}${typeof item.extra === 'string' ? item.extra : ''}`
+          try {
+            const parsed = new URL(raw)
+            if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) return []
+            return [parsed.href]
+          } catch {
+            return []
+          }
+        })
+        if (urls.length === 0) return []
+        const url = urls[lineAttempt % urls.length]!
+        return [{ url, codec, format: format.format_name }]
       }),
     ),
   )

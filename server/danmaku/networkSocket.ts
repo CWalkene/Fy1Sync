@@ -120,7 +120,7 @@ export function createNetworkSocket(raw: string, platform: DanmakuPlatform, opti
         maxRedirects: 0, requestTimeoutMs: timeoutMs }, options.resolve, routeUsesRemoteDns(route))
       if (stopped) return
       if (!check.ok) throw new Error('弹幕连接地址校验失败')
-      dispatcher = route.kind === 'direct' ? createPinnedDispatcher(url.hostname, check.addresses)
+      dispatcher = route.kind === 'direct' ? createPinnedDispatcher(url.hostname, check.addresses, timeoutMs)
         : createProxyDispatcher(route, timeoutMs)
       if (stopped) { release(); return }
       clearDeadline()

@@ -110,7 +110,7 @@ impl TickMomentDetector {
         }
         let image = gray_image(pixels, width, height)?;
         self.last_time = Some(time);
-        serde_json::to_string(&self.inner.push(&image, time))
+        serde_json::to_string(&self.inner.push(image, time))
             .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 }
@@ -145,8 +145,8 @@ pub fn tighten_camera(frames: &[u8], width: usize, height: usize, rough_json: &s
         serde_json::from_str(rough_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
     let images: Vec<_> = frames
         .chunks_exact(size)
-        .map(|chunk| stream_syncer_core::CameraFrame { data: chunk.to_vec(), width, height })
+        .map(|chunk| stream_syncer_core::CameraFrameRef { data: chunk, width, height })
         .collect();
-    serde_json::to_string(&stream_syncer_core::tighten_camera_box(&images, &rough))
+    serde_json::to_string(&stream_syncer_core::tighten_camera_box_refs(&images, &rough))
         .map_err(|e| JsValue::from_str(&e.to_string()))
 }

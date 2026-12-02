@@ -22,6 +22,18 @@ fn s<'a>(input: &'a Value, index: usize, key: &str, default: &'a str) -> &'a str
 fn de<T: DeserializeOwned>(v: &Value) -> Result<T, String> {
     serde_json::from_value(v.clone()).map_err(|e| e.to_string())
 }
+fn dim(v: &Value) -> Result<usize, String> {
+    let value = number(v);
+    if !value.is_finite() || value < 0.0 || value > MAX_IMAGE_PIXELS as f64 {
+        return Err(format!("invalid image dimension: {value}"));
+    }
+    Ok(value as usize)
+}
+fn de_image(v: &Value) -> Result<Image, String> {
+    let image: Image = de(v)?;
+    validate_image(&image)?;
+    Ok(image)
+}
 fn bytes(v: &Value) -> Result<Vec<u8>, String> {
     if let Some(array) = v.as_array() {
         Ok(array.iter().map(|v| number(v) as u8).collect())
@@ -80,20 +92,21 @@ pub fn dispatch(op: &str, mut input: Value) -> Result<Value, String> {
             num(2, "frameHeight", 0.0) as usize
         )),
         "normalizeRoi" => json!(normalize_roi(&de(a(0, "roi"))?)),
-        "toGrayscale" => json!(to_grayscale(
-            &bytes(a(0, "rgba"))?,
-            num(1, "width", 0.0) as usize,
-            num(2, "height", 0.0) as usize
-        )),
-        "binarize" => json!(binarize(&de(a(0, "image"))?, &de(a(1, "settings"))?)),
-        "inkRatio" => numeric(ink_ratio(&de(a(0, "image"))?)),
-        "boundingBox" => json!(bounding_box(&de(a(0, "image"))?)),
-        "cropBinary" => json!(crop_binary(&de(a(0, "image"))?, &de(a(1, "rect"))?)),
-        "normalizeGlyphCoverage" => json!(normalize_glyph_coverage(&de(a(0, "glyph"))?)),
-        "normalizeGlyph" => json!(normalize_glyph(&de(a(0, "glyph"))?)),
+        "toGrayscale" => {
+            let width = dim(a(1, "width"))?;
+            let height = dim(a(2, "height"))?;
+            validate_image_dimensions(width, height)?;
+            json!(to_grayscale(&bytes(a(0, "rgba"))?, width, height))
+        }
+        "binarize" => json!(binarize(&de_image(a(0, "image"))?, &de(a(1, "settings"))?)),
+        "inkRatio" => numeric(ink_ratio(&de_image(a(0, "image"))?)),
+        "boundingBox" => json!(bounding_box(&de_image(a(0, "image"))?)),
+        "cropBinary" => json!(crop_binary(&de_image(a(0, "image"))?, &de(a(1, "rect"))?)),
+        "normalizeGlyphCoverage" => json!(normalize_glyph_coverage(&de_image(a(0, "glyph"))?)),
+        "normalizeGlyph" => json!(normalize_glyph(&de_image(a(0, "glyph"))?)),
         "thresholdCoverage" => json!(threshold_coverage(&bytes(a(0, "coverage"))?)),
-        "columnProjection" => json!(column_projection(&de(a(0, "image"))?)),
-        "segmentGlyphs" => json!(segment_glyphs(&de(a(0, "image"))?, a(1, "options"))),
+        "columnProjection" => json!(column_projection(&de_image(a(0, "image"))?)),
+        "segmentGlyphs" => json!(segment_glyphs(&de_image(a(0, "image"))?, a(1, "options"))),
         "mergeGlyphBoxes" => json!(merge_glyph_boxes(
             &de::<Vec<GlyphBox>>(a(0, "boxes"))?,
             num(1, "from", 0.0) as isize,
@@ -128,6 +141,9 @@ pub fn dispatch(op: &str, mut input: Value) -> Result<Value, String> {
         "matchGlyph" => json!(match_glyph(&bytes(a(0, "mask"))?, &de(a(1, "templates"))?)),
         "recognizeFrame" => {
             let f = a(0, "frame");
+            let width = dim(&f["width"])?;
+            let height = dim(&f["height"])?;
+            validate_image_dimensions(width, height)?;
             let p: RecognitionProfile = de(a(1, "profile"))?;
             let t = if a(2, "templates").is_null() {
                 compile_templates(&p)
@@ -136,8 +152,8 @@ pub fn dispatch(op: &str, mut input: Value) -> Result<Value, String> {
             };
             recognize_frame(
                 &bytes(&f["data"])?,
-                number(&f["width"]) as usize,
-                number(&f["height"]) as usize,
+                width,
+                height,
                 &p,
                 &t,
                 a(3, "meta"),
@@ -247,5 +263,15 @@ mod tests {
             dispatch("median", json!([[]])).unwrap(),
             json!({"$number":"NaN"})
         );
+    }
+    #[test]
+    fn rejects_oversized_or_invalid_image_dimensions() {
+        assert!(dispatch("toGrayscale", json!([[], 5000, 5000])).is_err());
+        assert!(dispatch("toGrayscale", json!([[], -1, 10])).is_err());
+        assert!(dispatch(
+            "cropBinary",
+            json!([{"data": [], "width": 5000, "height": 5000}, {"x": 0, "y": 0, "width": 1, "height": 1}])
+        )
+        .is_err());
     }
 }

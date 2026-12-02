@@ -74,7 +74,7 @@ fn tick_moment_brackets_truth_at_5994_with_encoder_noise() {
         for (i, p) in image.data.iter_mut().enumerate() {
             *p = p.saturating_add(((n * 13 + i * 7) % 5) as u8);
         }
-        if let Some(tick) = detector.push(&image, time) {
+        if let Some(tick) = detector.push(image, time) {
             ticks.push(tick);
         }
     }
@@ -87,7 +87,7 @@ fn tick_moment_brackets_truth_at_5994_with_encoder_noise() {
     detector.reset();
     assert!(detector
         .push(
-            &Image {
+            Image {
                 data: vec![0; 4],
                 width: 2,
                 height: 2
@@ -101,13 +101,13 @@ fn tick_moment_brackets_truth_at_5994_with_encoder_noise() {
 fn invalid_images_and_changed_dimensions_reset_the_tick_history() {
     let mut detector = TickMomentDetector::new();
     let image = Image { data: vec![240; 4], width: 2, height: 2 };
-    assert!(detector.push(&image, 0.0).is_none());
+    assert!(detector.push(image.clone(), 0.0).is_none());
     let invalid = Image { data: vec![0; 3], width: 2, height: 2 };
-    assert!(detector.push(&invalid, 1.0).is_none());
-    assert!(detector.push(&image, 2.0).is_none());
-    assert!(detector.push(&image, f64::NAN).is_none());
-    assert!(detector.push(&image, 3.0).is_none());
+    assert!(detector.push(invalid, 1.0).is_none());
+    assert!(detector.push(image.clone(), 2.0).is_none());
+    assert!(detector.push(image.clone(), f64::NAN).is_none());
+    assert!(detector.push(image, 3.0).is_none());
     let resized = Image { data: vec![0; 6], width: 3, height: 2 };
-    assert!(detector.push(&resized, 4.0).is_none());
-    assert!(detector.push(&resized, 3.0).is_none());
+    assert!(detector.push(resized.clone(), 4.0).is_none());
+    assert!(detector.push(resized, 3.0).is_none());
 }

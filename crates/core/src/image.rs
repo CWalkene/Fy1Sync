@@ -1,6 +1,51 @@
 use crate::{js_round, PreprocessSettings, RoiRect};
 use serde::{Deserialize, Serialize};
 
+pub const MAX_IMAGE_PIXELS: usize = 16_777_216;
+
+pub fn validate_image_dimensions(width: usize, height: usize) -> Result<usize, String> {
+    width
+        .checked_mul(height)
+        .filter(|&count| count <= MAX_IMAGE_PIXELS)
+        .ok_or_else(|| format!("image dimensions out of bounds: {width}x{height}"))
+}
+
+pub fn validate_image(image: &Image) -> Result<usize, String> {
+    let count = validate_image_dimensions(image.width, image.height)?;
+    if image.data.len() > MAX_IMAGE_PIXELS {
+        return Err(format!("image buffer exceeds pixel limit: {}", image.data.len()));
+    }
+    Ok(count)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SegmentOptions {
+    pub min_column_ink: f64,
+    pub min_glyph_width: f64,
+    pub min_gap_width: f64,
+    pub min_ink_ratio: f64,
+}
+impl Default for SegmentOptions {
+    fn default() -> Self {
+        Self {
+            min_column_ink: 1.0,
+            min_glyph_width: 2.0,
+            min_gap_width: 1.0,
+            min_ink_ratio: 0.08,
+        }
+    }
+}
+impl SegmentOptions {
+    pub fn from_json(opt: &serde_json::Value) -> Self {
+        Self {
+            min_column_ink: crate::field_number(opt, "minColumnInk", 1.0),
+            min_glyph_width: crate::field_number(opt, "minGlyphWidth", 2.0),
+            min_gap_width: crate::field_number(opt, "minGapWidth", 1.0),
+            min_ink_ratio: crate::field_number(opt, "minInkRatio", 0.08),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Rect {
     pub x: f64,
@@ -87,7 +132,14 @@ pub fn normalize_roi(r: &RoiRect) -> RoiRect {
     }
 }
 pub fn to_grayscale(rgba: &[u8], w: usize, h: usize) -> Image {
-    let data = (0..w * h)
+    let Some(pixels) = w.checked_mul(h).filter(|&n| n <= MAX_IMAGE_PIXELS) else {
+        return Image {
+            data: Vec::new(),
+            width: 0,
+            height: 0,
+        };
+    };
+    let data = (0..pixels)
         .map(|i| {
             let j = i * 4;
             ((rgba.get(j).copied().unwrap_or(0) as u32 * 77
@@ -151,20 +203,46 @@ pub fn bounding_box(image: &Image) -> Option<Rect> {
     })
 }
 pub fn crop_binary(image: &Image, r: &Rect) -> Image {
-    let x0 = r.x.floor().max(0.0) as usize;
-    let y0 = r.y.floor().max(0.0) as usize;
-    let width = r.width.floor().min(image.width as f64 - x0 as f64).max(1.0) as usize;
-    let height = r
-        .height
-        .floor()
-        .min(image.height as f64 - y0 as f64)
-        .max(1.0) as usize;
-    let mut data = vec![0; width * height];
+    let empty = Image {
+        data: Vec::new(),
+        width: 0,
+        height: 0,
+    };
+    if image.width == 0
+        || image.height == 0
+        || ![r.x, r.y, r.width, r.height].iter().all(|v| v.is_finite())
+    {
+        return empty;
+    }
+    let rx = r.x.floor().max(0.0);
+    let ry = r.y.floor().max(0.0);
+    if rx >= image.width as f64 || ry >= image.height as f64 {
+        return empty;
+    }
+    let x0 = rx as usize;
+    let y0 = ry as usize;
+    let avail_w = image.width - x0;
+    let avail_h = image.height - y0;
+    let width = r.width.floor().clamp(1.0, avail_w as f64) as usize;
+    let height = r.height.floor().clamp(1.0, avail_h as f64) as usize;
+    let Some(total) = width.checked_mul(height).filter(|&n| n <= MAX_IMAGE_PIXELS) else {
+        return empty;
+    };
+    let mut data = vec![0; total];
     for y in 0..height {
-        let start = (y0 + y) * image.width + x0;
-        let end = (start + width).min(image.data.len());
+        let Some(row_start) = (y0 + y).checked_mul(image.width) else {
+            break;
+        };
+        let Some(start) = row_start.checked_add(x0) else {
+            break;
+        };
+        if start >= image.data.len() {
+            break;
+        }
+        let row_end = row_start.saturating_add(image.width).min(image.data.len());
+        let end = start.saturating_add(width).min(row_end);
         if start < end {
-            data[y * width..y * width + end - start].copy_from_slice(&image.data[start..end]);
+            data[y * width..y * width + (end - start)].copy_from_slice(&image.data[start..end]);
         }
     }
     Image {
@@ -179,6 +257,9 @@ pub fn normalize_glyph_coverage(glyph: &Image) -> Vec<u8> {
         return out;
     };
     let tight = crop_binary(glyph, &box_);
+    if tight.width == 0 || tight.height == 0 {
+        return out;
+    }
     let scale = 48.0 / tight.height as f64;
     let tw = js_round(tight.width as f64 * scale).clamp(1.0, 32.0) as usize;
     let ox = (32 - tw) / 2;
@@ -238,10 +319,13 @@ pub fn column_projection(image: &Image) -> Vec<usize> {
     p
 }
 pub fn segment_glyphs(image: &Image, opt: &serde_json::Value) -> SegmentResult {
-    let mc = crate::field_number(opt, "minColumnInk", 1.0);
-    let mw = crate::field_number(opt, "minGlyphWidth", 2.0);
-    let mg = crate::field_number(opt, "minGapWidth", 1.0);
-    let mi = crate::field_number(opt, "minInkRatio", 0.08);
+    segment_glyphs_with_options(image, SegmentOptions::from_json(opt))
+}
+pub fn segment_glyphs_with_options(image: &Image, opt: SegmentOptions) -> SegmentResult {
+    let mc = opt.min_column_ink;
+    let mw = opt.min_glyph_width;
+    let mg = opt.min_gap_width;
+    let mi = opt.min_ink_ratio;
     let projection = column_projection(image);
     let ct = mc.max(1.0);
     let mut runs = Vec::new();
@@ -488,5 +572,57 @@ mod tests {
             1.0
         );
         assert_eq!(exclude_glyph_box(&b, 1).len(), 1);
+    }
+    #[test]
+    fn crop_and_grayscale_guard_invalid_bounds() {
+        let img = Image {
+            data: vec![1, 2, 3, 4, 5, 6],
+            width: 3,
+            height: 2,
+        };
+        assert_eq!(
+            crop_binary(
+                &img,
+                &Rect {
+                    x: 3.0,
+                    y: 0.0,
+                    width: 2.0,
+                    height: 1.0,
+                },
+            )
+            .data,
+            Vec::<u8>::new()
+        );
+        assert_eq!(
+            crop_binary(
+                &img,
+                &Rect {
+                    x: f64::NAN,
+                    y: 0.0,
+                    width: 2.0,
+                    height: 2.0,
+                },
+            )
+            .data,
+            Vec::<u8>::new()
+        );
+        assert_eq!(
+            crop_binary(
+                &img,
+                &Rect {
+                    x: 1.0,
+                    y: 0.0,
+                    width: 100.0,
+                    height: 2.0,
+                },
+            ),
+            Image {
+                data: vec![2, 3, 5, 6],
+                width: 2,
+                height: 2,
+            }
+        );
+        assert_eq!(to_grayscale(&[], usize::MAX, 2).data, Vec::<u8>::new());
+        assert_eq!(to_grayscale(&[], 5000, 5000).data, Vec::<u8>::new());
     }
 }

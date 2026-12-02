@@ -1,13 +1,24 @@
 //! Conservative, session-only countdown discovery from supplied numeric glyph priors.
+#[cfg(test)]
+use crate::segment_glyphs;
 use crate::{
-    bounding_box, crop_binary, normalize_glyph, parse_countdown, segment_glyphs, unpack_bitmap,
-    GlyphBox, Image, Rect, RoiRect, TickMoment, TickMomentDetector, CLOCK_CHARS,
+    bounding_box, crop_binary, normalize_glyph, parse_countdown, segment_glyphs_with_options,
+    unpack_bitmap, GlyphBox, Image, Rect, RoiRect, SegmentOptions, TickMoment, TickMomentDetector,
+    CLOCK_CHARS,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 const MIN_SCORE: f64 = 0.82;
 const MIN_MARGIN: f64 = 0.035;
+const EARLY_EXIT_CONFIDENCE: f64 = 0.92;
+const EARLY_EXIT_MARGIN: f64 = 0.06;
+const BASIC_SEGMENT_OPTIONS: SegmentOptions = SegmentOptions {
+    min_column_ink: 1.0,
+    min_glyph_width: 1.0,
+    min_gap_width: 1.0,
+    min_ink_ratio: 0.02,
+};
 // Standard CS2 round clocks never exceed 1:55; adjacent score digits must not become minutes.
 const MAX_FORMAL_SECONDS: f64 = 115.0;
 const SEARCH_INTERVAL: f64 = 0.25;
@@ -185,20 +196,21 @@ fn enclosed_topology(words: &[u64; 24]) -> (u8, [u8; 4]) {
     let mut seen = [false; 1536];
     let mut holes = 0;
     let mut centers = [0; 4];
-    let mut queue = Vec::with_capacity(1536);
+    let mut queue = [0u16; 1536];
     for start in 0..1536 {
         if seen[start] || words[start / 64] >> (start % 64) & 1 != 0 {
             continue;
         }
-        queue.clear();
-        queue.push(start);
+        queue[0] = start as u16;
+        let (mut head, mut tail) = (0usize, 1usize);
         seen[start] = true;
-        let (mut cursor, mut touches_edge) = (0, false);
-        while cursor < queue.len() {
-            let at = queue[cursor];
-            cursor += 1;
+        let (mut touches_edge, mut y_sum) = (false, 0usize);
+        while head < tail {
+            let at = queue[head] as usize;
+            head += 1;
             let x = at % 32;
             let y = at / 32;
+            y_sum += y;
             touches_edge |= x == 0 || x == 31 || y == 0 || y == 47;
             for next in [
                 if x > 0 { at - 1 } else { at },
@@ -208,18 +220,15 @@ fn enclosed_topology(words: &[u64; 24]) -> (u8, [u8; 4]) {
             ] {
                 if !seen[next] && words[next / 64] >> (next % 64) & 1 == 0 {
                     seen[next] = true;
-                    queue.push(next);
+                    queue[tail] = next as u16;
+                    tail += 1;
                 }
             }
         }
         // Ignore tiny rasterization pinholes, while retaining digit counters.
-        if !touches_edge && queue.len() >= 12 {
+        if !touches_edge && tail >= 12 {
             if holes < 4 {
-                centers[holes as usize] = ((queue.iter().map(|index| index / 32).sum::<usize>()
-                    as f64
-                    / queue.len() as f64)
-                    * 2.0)
-                    .round() as u8;
+                centers[holes as usize] = ((y_sum as f64 / tail as f64) * 2.0).round() as u8;
             }
             holes += 1;
         }
@@ -678,9 +687,9 @@ impl BasicClockRecognizer {
             };
             timing
                 .tick
-                .push(&crop_binary(&reading.gray, &local_timing_rect), media_time)
+                .push(crop_binary(&reading.gray, &local_timing_rect), media_time)
         } else {
-            timing.tick.push(&reading.gray, media_time)
+            timing.tick.push(reading.gray, media_time)
         };
         if let Some(tick) = tick {
             timing.pending_tick = Some(tick);
@@ -795,6 +804,13 @@ impl BasicClockRecognizer {
             };
         };
         let gray = scaled_region_gray(rgba, width, &bounds, 960);
+        if gray.width == 0 || gray.height == 0 {
+            return Discovery {
+                readings: Vec::new(),
+                regions: Vec::new(),
+                failure: None,
+            };
+        }
         let scale_x = bounds.width / gray.width as f64;
         let scale_y = bounds.height / gray.height as f64;
         let mut regions: Vec<Rect> = Vec::new();
@@ -881,7 +897,6 @@ impl BasicClockRecognizer {
         let mut failed_debug = Value::Null;
         let mut failed_threshold = None;
         let mut failed_reason = "no-candidates";
-        let segment_options = json!({"minGlyphWidth":1,"minInkRatio":0.02});
         let preferred_threshold = self
             .track
             .as_ref()
@@ -894,14 +909,15 @@ impl BasicClockRecognizer {
         {
             thresholds.swap(0, index);
         }
-        for threshold in thresholds {
+        for (attempt_index, threshold) in thresholds.into_iter().enumerate() {
             let binary = threshold_gray(&gray, threshold);
-            let mut segmented = segment_glyphs(&binary, &segment_options);
+            let mut segmented = segment_glyphs_with_options(&binary, BASIC_SEGMENT_OPTIONS);
             if let Some(split) = self.split_seconds_pair(&gray, &binary, &segmented.boxes) {
                 segmented.boxes = split;
             }
             let mut text = String::new();
             let mut scores = Vec::new();
+            let mut min_margin = f64::INFINITY;
             let mut normalized = Vec::new();
             let mut matches = Vec::new();
             let count_valid = matches!(segmented.boxes.len(), 4 | 5);
@@ -924,14 +940,16 @@ impl BasicClockRecognizer {
                 let mask = normalize_glyph(&crop_binary(&binary, &glyph.rect()));
                 let source = crop_binary(&gray, &glyph.rect());
                 let (char, score, runner) = self.match_glyph(&mask, &source);
+                let margin = score - runner;
                 let full_digit = index == colon_index
                     || (glyph.width <= glyph.height * 0.95 && glyph.height >= digit_height * 0.80);
-                if !full_digit || score < MIN_SCORE || score - runner < MIN_MARGIN {
+                if !full_digit || score < MIN_SCORE || margin < MIN_MARGIN {
                     valid = false;
                     if !want_debug {
                         break;
                     }
                 }
+                min_margin = min_margin.min(margin);
                 text.push_str(char);
                 scores.push(score);
                 if want_debug {
@@ -989,6 +1007,14 @@ impl BasicClockRecognizer {
             best = Some((
                 text, seconds, confidence, scores, debug, threshold, glyph_rect,
             ));
+            if !want_debug
+                && attempt_index == 0
+                && preferred_threshold == Some(threshold)
+                && confidence >= EARLY_EXIT_CONFIDENCE
+                && min_margin >= EARLY_EXIT_MARGIN
+            {
+                break;
+            }
         }
         if let Some((text, seconds, confidence, scores, debug, threshold, glyph_rect)) = best {
             ReadAttempt {
@@ -1427,23 +1453,42 @@ fn scaled_gray(rgba: &[u8], width: usize, height: usize, max_width: usize) -> Im
     )
 }
 fn scaled_region_gray(rgba: &[u8], frame_width: usize, region: &Rect, max_width: usize) -> Image {
-    let source_width = region.width as usize;
-    let source_height = region.height as usize;
+    let frame_height = frame_width
+        .checked_mul(4)
+        .filter(|&row_bytes| row_bytes > 0)
+        .map_or(0, |row_bytes| rgba.len() / row_bytes);
+    let source_width = region.width.max(0.0) as usize;
+    let source_height = region.height.max(0.0) as usize;
+    if frame_width == 0
+        || frame_height == 0
+        || source_width == 0
+        || source_height == 0
+        || max_width == 0
+    {
+        return Image {
+            data: Vec::new(),
+            width: 0,
+            height: 0,
+        };
+    }
     let scale = (source_width as f64 / max_width as f64).max(1.0);
     let w = (source_width as f64 / scale).round().max(1.0) as usize;
     let h = (source_height as f64 / scale).round().max(1.0) as usize;
     let mut data = Vec::with_capacity(w * h);
+    let origin_x = region.x.max(0.0) as usize;
+    let origin_y = region.y.max(0.0) as usize;
     let x_offsets: Vec<_> = (0..w)
         .map(|x| {
-            ((region.x as usize)
+            (origin_x
                 + (((2 * x as u64 + 1) * source_width as u64) / (2 * w as u64)) as usize)
                 .min(frame_width - 1)
                 * 4
         })
         .collect();
     for y in 0..h {
-        let source_y = region.y as usize
-            + (((2 * y as u64 + 1) * source_height as u64) / (2 * h as u64)) as usize;
+        let source_y = (origin_y
+            + (((2 * y as u64 + 1) * source_height as u64) / (2 * h as u64)) as usize)
+            .min(frame_height - 1);
         let row = source_y * frame_width * 4;
         for x_offset in &x_offsets {
             let index = row + x_offset;
@@ -1708,6 +1753,9 @@ fn clock_regions(image: &Image) -> Vec<Rect> {
                         && !regions.iter().any(|existing| same_region(existing, &rect))
                     {
                         regions.push(rect);
+                        if regions.len() >= MAX_CANDIDATES {
+                            return regions;
+                        }
                     }
                 }
             }

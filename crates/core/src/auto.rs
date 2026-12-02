@@ -30,8 +30,8 @@ impl TickMomentDetector {
     }
     /// Returns the bracket of the first changed frame. Midpoint is an estimate,
     /// never a claim that time inside an exposure was directly observed.
-    pub fn push(&mut self, image: &Image, time: f64) -> Option<TickMoment> {
-        if !valid_image(image) || !time.is_finite() {
+    pub fn push(&mut self, image: Image, time: f64) -> Option<TickMoment> {
+        if !valid_image(&image) || !time.is_finite() {
             self.reset();
             return None;
         }
@@ -68,7 +68,7 @@ impl TickMomentDetector {
                 }
             }
         }
-        self.previous = Some(image.clone());
+        self.previous = Some(image);
         self.previous_time = Some(time);
         result
     }

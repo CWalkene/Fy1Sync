@@ -84,15 +84,25 @@ pub fn js_to_fixed(value: f64, digits: usize) -> String {
     if value.abs() >= 1e21 {
         return value.to_string();
     }
+    let digits = digits.min(20);
     let sign = if value < 0.0 { "-" } else { "" };
     let raw = value.abs().to_bits();
     let exp = ((raw >> 52) & 2047) as i32;
     let frac = raw & ((1u64 << 52) - 1);
     let mant = if exp == 0 { frac } else { frac | (1u64 << 52) };
     let shift = if exp == 0 { -1074 } else { exp - 1023 - 52 };
-    let numerator = (mant as u128) * 10u128.pow(digits as u32);
+    let Some(base) = 10u128.checked_pow(digits as u32) else {
+        return format!("{value:.digits$}");
+    };
+    let Some(numerator) = (mant as u128).checked_mul(base) else {
+        return format!("{value:.digits$}");
+    };
     let integer = if shift >= 0 {
-        numerator.checked_shl(shift as u32).unwrap_or(0)
+        let bits = shift as u32;
+        if bits >= 128 || numerator > (u128::MAX >> bits) {
+            return format!("{value:.digits$}");
+        }
+        numerator << bits
     } else {
         let bits = (-shift) as u32;
         if bits >= 128 {
@@ -107,7 +117,6 @@ pub fn js_to_fixed(value: f64, digits: usize) -> String {
     if digits == 0 {
         return format!("{sign}{integer}");
     }
-    let base = 10u128.pow(digits as u32);
     format!(
         "{sign}{}.{:0width$}",
         integer / base,
@@ -149,4 +158,17 @@ pub(crate) fn js_min(a: f64, b: f64) -> f64 {
 
 pub(crate) fn js_whitespace(c: char) -> bool {
     matches!(c,'\u{0009}'..='\u{000d}'|'\u{0020}'|'\u{00a0}'|'\u{1680}'|'\u{2000}'..='\u{200a}'|'\u{2028}'|'\u{2029}'|'\u{202f}'|'\u{205f}'|'\u{3000}'|'\u{feff}')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::js_to_fixed;
+
+    #[test]
+    fn js_to_fixed_handles_large_digits_without_overflow() {
+        assert_eq!(js_to_fixed(1.25, 2), "1.25");
+        assert_eq!(js_to_fixed(1.25, 25), "1.25000000000000000000");
+        assert_eq!(js_to_fixed(1e20, 20).len(), 42);
+        assert_eq!(js_to_fixed(f64::NAN, 30), "NaN");
+    }
 }

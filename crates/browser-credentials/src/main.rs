@@ -45,8 +45,21 @@ impl Drop for Request {
 fn decode(value: &str, limit: usize) -> Result<Zeroizing<Vec<u8>>> {
     if value.len() > limit * 2 { return Err(INVALID); }
     let bytes = Zeroizing::new(STANDARD.decode(value).map_err(|_| INVALID)?);
-    if bytes.is_empty() || bytes.len() > limit || STANDARD.encode(&*bytes) != value { return Err(INVALID); }
+    let canonical = Zeroizing::new(STANDARD.encode(&*bytes));
+    if bytes.is_empty() || bytes.len() > limit || canonical.as_str() != value { return Err(INVALID); }
     Ok(bytes)
+}
+
+fn cng_key_name(browser: &str, version: u8) -> Result<&'static str> {
+    match (browser, version) {
+        ("chrome", 3) => Ok("Google Chromekey1"),
+        ("chrome", 4) => Ok("Google Chromekey2"),
+        ("chromium", 3) => Ok("Chromiumkey1"),
+        ("chromium", 4) => Ok("Chromiumkey2"),
+        // Non-Chrome Chromium forks do not share Chrome's CNG key names.
+        ("edge" | "brave" | "vivaldi" | "opera", 3 | 4) => Err(DECRYPT),
+        _ => Err(INVALID),
+    }
 }
 
 fn request(text: &[u8]) -> Result<Request> {
@@ -80,7 +93,7 @@ mod native {
     use std::{mem::{size_of, zeroed}, ptr::{null, null_mut}, thread, time::{Duration, Instant}};
     use windows_sys::Win32::{
         Foundation::*, Security::{*, Authorization::*, Cryptography::*},
-        Storage::FileSystem::*, System::{Diagnostics::ToolHelp::*, Pipes::*, Threading::*},
+        Storage::FileSystem::*, System::{Diagnostics::ToolHelp::*, IO::*, Pipes::*, Threading::*},
         UI::{Shell::*, WindowsAndMessaging::SW_HIDE},
     };
 
@@ -94,17 +107,19 @@ mod native {
         unsafe { checked(OpenProcessToken(process, access, &mut value))?; }
         Ok(Handle(value))
     }
-    fn token_info(handle: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Result<Vec<usize>> {
+    fn token_info(handle: HANDLE, class: TOKEN_INFORMATION_CLASS, min_size: usize) -> Result<Vec<usize>> {
         let mut bytes = 0;
         unsafe { GetTokenInformation(handle, class, null_mut(), 0, &mut bytes); }
-        if bytes == 0 || bytes > 16384 { return Err(DECRYPT); }
+        if (bytes as usize) < min_size || bytes > 16384 { return Err(DECRYPT); }
         let mut buffer = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
-        unsafe { checked(GetTokenInformation(handle, class, buffer.as_mut_ptr().cast(), bytes, &mut bytes))?; }
+        let mut written = 0;
+        unsafe { checked(GetTokenInformation(handle, class, buffer.as_mut_ptr().cast(), bytes, &mut written))?; }
+        if (written as usize) < min_size || written > bytes { return Err(DECRYPT); }
         Ok(buffer)
     }
     pub fn elevated() -> Result<bool> {
         let own = token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?;
-        let buffer = token_info(own.0, TokenElevation)?;
+        let buffer = token_info(own.0, TokenElevation, size_of::<TOKEN_ELEVATION>())?;
         Ok(unsafe { (*(buffer.as_ptr() as *const TOKEN_ELEVATION)).TokenIsElevated != 0 })
     }
     fn enable_debug() -> Result<()> {
@@ -137,7 +152,7 @@ mod native {
                 let process = Handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID) });
                 if !process.0.is_null() {
                     if let Ok(source) = token(process.0, TOKEN_QUERY | TOKEN_DUPLICATE) {
-                        if let Ok(buffer) = token_info(source.0, TokenUser) {
+                        if let Ok(buffer) = token_info(source.0, TokenUser, size_of::<TOKEN_USER>()) {
                             let user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
                             if unsafe { IsWellKnownSid(user.User.Sid, WinLocalSystemSid) } != 0 {
                                 let mut duplicate = null_mut();
@@ -156,7 +171,8 @@ mod native {
         Err(DECRYPT)
     }
     pub fn unprotect(bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-        let input = CRYPT_INTEGER_BLOB { cbData: bytes.len() as u32, pbData: bytes.as_ptr() as *mut u8 };
+        let len = u32::try_from(bytes.len()).map_err(|_| INVALID)?;
+        let input = CRYPT_INTEGER_BLOB { cbData: len, pbData: bytes.as_ptr() as *mut u8 };
         let mut output: CRYPT_INTEGER_BLOB = unsafe { zeroed() };
         unsafe {
             checked(CryptUnprotectData(&input, null_mut(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output))?;
@@ -174,11 +190,11 @@ mod native {
         let _identity = system()?;
         unprotect(&blob[4..])
     }
-    fn cng(blob: &[u8], version: u8) -> Result<Zeroizing<Vec<u8>>> {
-        if blob.len() != 32 || !matches!(version, 3 | 4) { return Err(INVALID); }
+    fn cng(blob: &[u8], browser: &str, version: u8) -> Result<Zeroizing<Vec<u8>>> {
+        if blob.len() != 32 { return Err(INVALID); }
+        let key_name = wide(cng_key_name(browser, version)?);
         let _identity = system()?;
         let provider_name = wide("Microsoft Software Key Storage Provider");
-        let key_name = wide(if version == 4 { "Google Chromekey2" } else { "Google Chromekey1" });
         let mut provider = 0;
         let mut key = 0;
         let operation = (|| unsafe {
@@ -197,38 +213,87 @@ mod native {
 
     #[derive(Serialize, Deserialize)]
     #[serde(tag = "operation", deny_unknown_fields)]
-    enum PipeRequest { System { blob: String }, Cng { version: u8, blob: String }, Finish }
+    enum PipeRequest { System { blob: String }, Cng { browser: String, version: u8, blob: String }, Finish }
+    impl Drop for PipeRequest {
+        fn drop(&mut self) {
+            match self {
+                Self::System { blob } | Self::Cng { blob, .. } => blob.zeroize(),
+                Self::Finish => {}
+            }
+        }
+    }
     #[derive(Serialize, Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct PipeResponse { value: Option<String>, error_code: Option<String> }
     impl Drop for PipeResponse { fn drop(&mut self) { if let Some(value) = &mut self.value { value.zeroize(); } } }
 
-    fn write_message<T: Serialize>(handle: HANDLE, message: &T) -> Result<()> {
+    fn create_event() -> Result<Handle> {
+        let handle = unsafe { CreateEventW(null(), 1, 0, null()) };
+        if handle.is_null() { return Err(DECRYPT); }
+        Ok(Handle(handle))
+    }
+    fn wait_overlapped(handle: HANDLE, overlapped: &mut OVERLAPPED, event: HANDLE, timeout: Duration) -> Result<u32> {
+        let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
+        let wait = unsafe { WaitForSingleObject(event, millis) };
+        let mut transferred = 0;
+        if wait == WAIT_OBJECT_0 {
+            unsafe { checked(GetOverlappedResult(handle, overlapped, &mut transferred, 0))?; }
+            return Ok(transferred);
+        }
+        // Cancel and drain before returning so the kernel never writes to popped stack buffers.
+        unsafe {
+            let _ = CancelIoEx(handle, overlapped);
+            let _ = GetOverlappedResult(handle, overlapped, &mut transferred, 1);
+        }
+        Err(if wait == WAIT_TIMEOUT { TIMEOUT } else { DECRYPT })
+    }
+    fn write_message_with_timeout<T: Serialize>(handle: HANDLE, message: &T, timeout: Duration) -> Result<()> {
         let bytes = Zeroizing::new(serde_json::to_vec(message).map_err(|_| INVALID)?);
         if bytes.len() > MAX_MESSAGE { return Err(INVALID); }
-        let mut written = 0;
-        unsafe { checked(WriteFile(handle, bytes.as_ptr(), bytes.len() as u32, &mut written, null_mut()))?; }
+        let len = u32::try_from(bytes.len()).map_err(|_| INVALID)?;
+        let event = create_event()?;
+        let mut overlapped: OVERLAPPED = unsafe { zeroed() };
+        overlapped.hEvent = event.0;
+        let ok = unsafe { WriteFile(handle, bytes.as_ptr(), len, null_mut(), &mut overlapped) };
+        let written = if ok != 0 {
+            let mut transferred = 0;
+            unsafe { checked(GetOverlappedResult(handle, &overlapped, &mut transferred, 0))?; }
+            transferred
+        } else if unsafe { GetLastError() } == ERROR_IO_PENDING {
+            wait_overlapped(handle, &mut overlapped, event.0, timeout)?
+        } else {
+            return Err(DECRYPT);
+        };
         if written as usize != bytes.len() { return Err(DECRYPT); }
         Ok(())
     }
-    fn read_message<T: for<'de> Deserialize<'de>>(handle: HANDLE) -> Result<T> {
-        let deadline = Instant::now() + Duration::from_secs(30);
+    fn write_message<T: Serialize>(handle: HANDLE, message: &T) -> Result<()> {
+        write_message_with_timeout(handle, message, Duration::from_secs(30))
+    }
+    fn read_message_with_timeout<T: for<'de> Deserialize<'de>>(handle: HANDLE, timeout: Duration) -> Result<T> {
         let mut buffer = Zeroizing::new(vec![0u8; MAX_MESSAGE]);
-        loop {
-            let mut read = 0;
-            let ok = unsafe { ReadFile(handle, buffer.as_mut_ptr(), buffer.len() as u32, &mut read, null_mut()) };
-            if ok != 0 {
-                if read == 0 { return Err(DECRYPT); }
-                return serde_json::from_slice(&buffer[..read as usize]).map_err(|_| INVALID);
-            }
-            if unsafe { GetLastError() } != ERROR_NO_DATA { return Err(DECRYPT); }
-            if Instant::now() >= deadline { return Err(TIMEOUT); }
-            thread::sleep(Duration::from_millis(20));
-        }
+        let event = create_event()?;
+        let mut overlapped: OVERLAPPED = unsafe { zeroed() };
+        overlapped.hEvent = event.0;
+        let ok = unsafe { ReadFile(handle, buffer.as_mut_ptr(), buffer.len() as u32, null_mut(), &mut overlapped) };
+        let read = if ok != 0 {
+            let mut transferred = 0;
+            unsafe { checked(GetOverlappedResult(handle, &overlapped, &mut transferred, 0))?; }
+            transferred
+        } else if unsafe { GetLastError() } == ERROR_IO_PENDING {
+            wait_overlapped(handle, &mut overlapped, event.0, timeout)?
+        } else {
+            return Err(DECRYPT);
+        };
+        if read == 0 { return Err(DECRYPT); }
+        serde_json::from_slice(&buffer[..read as usize]).map_err(|_| INVALID)
+    }
+    fn read_message<T: for<'de> Deserialize<'de>>(handle: HANDLE) -> Result<T> {
+        read_message_with_timeout(handle, Duration::from_secs(30))
     }
     fn user_sid() -> Result<String> {
         let own = token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?;
-        let buffer = token_info(own.0, TokenUser)?;
+        let buffer = token_info(own.0, TokenUser, size_of::<TOKEN_USER>())?;
         let user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
         let mut text = null_mut();
         unsafe { checked(ConvertSidToStringSidW(user.User.Sid, &mut text))?; }
@@ -248,10 +313,22 @@ mod native {
         let own = std::fs::canonicalize(own).map_err(|_| DECRYPT)?;
         Ok(image.to_string_lossy().to_lowercase() == own.to_string_lossy().to_lowercase())
     }
+    struct ProcessGuard(Option<Handle>);
+    impl ProcessGuard {
+        fn handle(&self) -> HANDLE { self.0.as_ref().unwrap().0 }
+        fn disarm(mut self) -> Handle { self.0.take().unwrap() }
+    }
+    impl Drop for ProcessGuard {
+        fn drop(&mut self) {
+            if let Some(process) = &self.0 {
+                unsafe { TerminateProcess(process.0, 1); }
+            }
+        }
+    }
     struct Elevated { pipe: Handle, process: Handle }
     impl Drop for Elevated {
         fn drop(&mut self) {
-            let _ = write_message(self.pipe.0, &PipeRequest::Finish);
+            let _ = write_message_with_timeout(self.pipe.0, &PipeRequest::Finish, Duration::from_millis(500));
             unsafe { if WaitForSingleObject(self.process.0, 1000) != WAIT_OBJECT_0 { TerminateProcess(self.process.0, 1); } }
         }
     }
@@ -266,8 +343,8 @@ mod native {
             let mut descriptor = null_mut();
             unsafe { checked(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut descriptor, null_mut()))?; }
             let security = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: descriptor, bInheritHandle: 0 };
-            let pipe = Handle(unsafe { CreateNamedPipeW(wide(&name).as_ptr(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, MAX_MESSAGE as u32,
+            let pipe = Handle(unsafe { CreateNamedPipeW(wide(&name).as_ptr(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, MAX_MESSAGE as u32,
                 MAX_MESSAGE as u32, 30000, &security) });
             unsafe { LocalFree(descriptor); }
             if pipe.0 == INVALID_HANDLE_VALUE { return Err(DECRYPT); }
@@ -284,22 +361,51 @@ mod native {
             }
             let process = Handle(launch.hProcess);
             if process.0.is_null() { return Err(DECRYPT); }
-            let expected = unsafe { GetProcessId(process.0) };
+            let guard = ProcessGuard(Some(process));
+            let expected = unsafe { GetProcessId(guard.handle()) };
             let deadline = Instant::now() + Duration::from_secs(30);
             loop {
-                let connected = unsafe { ConnectNamedPipe(pipe.0, null_mut()) } != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
-                if connected {
-                    let mut actual = 0;
-                    if unsafe { GetNamedPipeClientProcessId(pipe.0, &mut actual) } != 0 && actual == expected && same_executable(process.0)? {
-                        return Ok(Self { pipe, process });
+                let event = create_event()?;
+                let mut overlapped: OVERLAPPED = unsafe { zeroed() };
+                overlapped.hEvent = event.0;
+                let ok = unsafe { ConnectNamedPipe(pipe.0, &mut overlapped) };
+                if ok == 0 {
+                    let err = unsafe { GetLastError() };
+                    if err == ERROR_IO_PENDING {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            let mut unused = 0;
+                            unsafe {
+                                let _ = CancelIoEx(pipe.0, &overlapped);
+                                let _ = GetOverlappedResult(pipe.0, &overlapped, &mut unused, 1);
+                            }
+                            return Err(TIMEOUT);
+                        }
+                        let handles = [event.0, guard.handle()];
+                        let millis = u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX - 1);
+                        let wait = unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, millis) };
+                        let mut unused = 0;
+                        if wait == WAIT_OBJECT_0 {
+                            unsafe { checked(GetOverlappedResult(pipe.0, &overlapped, &mut unused, 0))?; }
+                        } else {
+                            unsafe {
+                                let _ = CancelIoEx(pipe.0, &overlapped);
+                                let _ = GetOverlappedResult(pipe.0, &overlapped, &mut unused, 1);
+                            }
+                            return Err(TIMEOUT);
+                        }
+                    } else if err != ERROR_PIPE_CONNECTED {
+                        return Err(DECRYPT);
                     }
-                    unsafe { DisconnectNamedPipe(pipe.0); }
                 }
-                if Instant::now() >= deadline || unsafe { WaitForSingleObject(process.0, 0) } == WAIT_OBJECT_0 {
-                    unsafe { TerminateProcess(process.0, 1); }
+                let mut actual = 0;
+                if unsafe { GetNamedPipeClientProcessId(pipe.0, &mut actual) } != 0 && actual == expected && same_executable(guard.handle())? {
+                    return Ok(Self { pipe, process: guard.disarm() });
+                }
+                unsafe { DisconnectNamedPipe(pipe.0); }
+                if Instant::now() >= deadline || unsafe { WaitForSingleObject(guard.handle(), 0) } == WAIT_OBJECT_0 {
                     return Err(TIMEOUT);
                 }
-                thread::sleep(Duration::from_millis(20));
             }
         }
         fn rpc(&self, message: PipeRequest) -> Result<Zeroizing<Vec<u8>>> {
@@ -331,8 +437,12 @@ mod native {
             if content.len() == 93 {
                 let version = content[0];
                 let intermediate = if let Some(child) = &child {
-                    child.rpc(PipeRequest::Cng { version, blob: STANDARD.encode(&content[1..33]) })?
-                } else { cng(&content[1..33], version)? };
+                    child.rpc(PipeRequest::Cng {
+                        browser: value.browser.clone(),
+                        version,
+                        blob: STANDARD.encode(&content[1..33]),
+                    })?
+                } else { cng(&content[1..33], &value.browser, version)? };
                 if intermediate.len() != 32 { return Err(DECRYPT); }
                 result.cng_unwrapped_key = Some(STANDARD.encode(&*intermediate));
             }
@@ -348,7 +458,7 @@ mod native {
         let deadline = Instant::now() + Duration::from_secs(30);
         let pipe = loop {
             let handle = unsafe { CreateFileW(wide(name).as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, null(), OPEN_EXISTING,
-                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, null_mut()) };
+                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION | FILE_FLAG_OVERLAPPED, null_mut()) };
             if handle != INVALID_HANDLE_VALUE { break Handle(handle); }
             if Instant::now() >= deadline { return Err(TIMEOUT); }
             thread::sleep(Duration::from_millis(20));
@@ -358,22 +468,25 @@ mod native {
         if actual != parent { return Err(INVALID); }
         let parent_handle = Handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, parent) });
         if parent_handle.0.is_null() || !same_executable(parent_handle.0)? { return Err(INVALID); }
-        let mode = PIPE_READMODE_MESSAGE | PIPE_NOWAIT;
+        let mode = PIPE_READMODE_MESSAGE | PIPE_WAIT;
         unsafe { checked(SetNamedPipeHandleState(pipe.0, &mode, null(), null()))?; }
         let first: PipeRequest = read_message(pipe.0)?;
-        let outer = match first {
-            PipeRequest::System { mut blob } => { let decoded = decode(&blob, 8192)?; blob.zeroize(); system_dpapi(&decoded) },
+        let outer = match &first {
+            PipeRequest::System { blob } => { let decoded = decode(blob, 8192)?; system_dpapi(&decoded) },
             _ => Err(INVALID),
         };
+        drop(first);
         let response = PipeResponse { value: outer.as_ref().ok().map(|bytes| STANDARD.encode(&**bytes)),
             error_code: outer.as_ref().err().map(|code| code.to_string()) };
         write_message(pipe.0, &response)?;
         outer?;
-        match read_message::<PipeRequest>(pipe.0)? {
+        let second: PipeRequest = read_message(pipe.0)?;
+        match &second {
             PipeRequest::Finish => Ok(()),
-            PipeRequest::Cng { version, mut blob } => {
-                let decoded = decode(&blob, 32)?; blob.zeroize();
-                let result = cng(&decoded, version);
+            PipeRequest::Cng { browser, version, blob } => {
+                let decoded = decode(blob, 32)?;
+                let result = cng(&decoded, browser, *version);
+                drop(second);
                 let response = PipeResponse { value: result.as_ref().ok().map(|bytes| STANDARD.encode(&**bytes)),
                     error_code: result.err().map(|code| code.to_string()) };
                 write_message(pipe.0, &response)?;
@@ -386,12 +499,22 @@ mod native {
     pub fn self_test() -> Result<()> {
         if !elevated()? { return Err(DECRYPT); }
         fn protect(bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
-            let input = CRYPT_INTEGER_BLOB { cbData: bytes.len() as u32, pbData: bytes.as_ptr() as *mut u8 };
+            let len = u32::try_from(bytes.len()).map_err(|_| INVALID)?;
+            let input = CRYPT_INTEGER_BLOB { cbData: len, pbData: bytes.as_ptr() as *mut u8 };
             let mut output: CRYPT_INTEGER_BLOB = unsafe { zeroed() };
-            unsafe { checked(CryptProtectData(&input, null(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output))?; }
-            let result = Zeroizing::new(unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() });
-            unsafe { std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize).zeroize(); LocalFree(output.pbData.cast()); }
-            Ok(result)
+            unsafe {
+                checked(CryptProtectData(&input, null(), null(), null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output))?;
+                let result = if output.pbData.is_null() || output.cbData > 16384 {
+                    Err(DECRYPT)
+                } else {
+                    Ok(Zeroizing::new(std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec()))
+                };
+                if !output.pbData.is_null() {
+                    std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize).zeroize();
+                    LocalFree(output.pbData.cast());
+                }
+                result
+            }
         }
         let mut fixture = Zeroizing::new(vec![0u8; 32]);
         if unsafe { BCryptGenRandom(null_mut(), fixture.as_mut_ptr(), 32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) } != 0 { return Err(DECRYPT); }
@@ -408,6 +531,34 @@ mod native {
         if *decoded != *fixture { return Err(DECRYPT); }
         println!("{{\"status\":\"passed\",\"namedPipeRoundTrip\":true,\"peerProcessAndImageVerified\":true,\"originalUserDpapiRoundTrip\":true,\"browserDataAccessed\":false,\"keyValuesLogged\":false}}");
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn write_message_for_test<T: Serialize>(handle: HANDLE, message: &T, timeout: Duration) -> Result<()> {
+        write_message_with_timeout(handle, message, timeout)
+    }
+    #[cfg(test)]
+    pub fn read_message_for_test<T: for<'de> Deserialize<'de>>(handle: HANDLE, timeout: Duration) -> Result<T> {
+        read_message_with_timeout(handle, timeout)
+    }
+    #[cfg(test)]
+    pub fn connect_for_test(pipe: HANDLE, timeout: Duration) -> Result<()> {
+        let event = create_event()?;
+        let mut overlapped: OVERLAPPED = unsafe { zeroed() };
+        overlapped.hEvent = event.0;
+        let ok = unsafe { ConnectNamedPipe(pipe, &mut overlapped) };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_PIPE_CONNECTED {
+            return Ok(());
+        }
+        if err == ERROR_IO_PENDING {
+            let _ = wait_overlapped(pipe, &mut overlapped, event.0, timeout)?;
+            return Ok(());
+        }
+        Err(DECRYPT)
     }
 }
 
@@ -492,5 +643,67 @@ mod tests {
         assert!(framing(&frame(&[5u8; 93])).is_err());
         let mut extra = frame(&[0u8; 32]); extra.push(0);
         assert!(framing(&extra).is_err());
+    }
+    #[test]
+    fn cng_key_routing_matches_browser_and_rejects_unmapped_browsers() {
+        assert_eq!(cng_key_name("chrome", 3), Ok("Google Chromekey1"));
+        assert_eq!(cng_key_name("chrome", 4), Ok("Google Chromekey2"));
+        assert_eq!(cng_key_name("chromium", 3), Ok("Chromiumkey1"));
+        assert_eq!(cng_key_name("chromium", 4), Ok("Chromiumkey2"));
+        for browser in ["edge", "brave", "vivaldi", "opera"] {
+            assert_eq!(cng_key_name(browser, 3), Err(DECRYPT));
+            assert_eq!(cng_key_name(browser, 4), Err(DECRYPT));
+        }
+        assert_eq!(cng_key_name("chrome", 2), Err(INVALID));
+        assert_eq!(cng_key_name("unknown", 3), Err(INVALID));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn overlapped_named_pipe_round_trip_and_timeout_work() {
+        use std::{ptr::{null, null_mut}, time::Duration};
+        use windows_sys::Win32::{
+            Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE},
+            Storage::FileSystem::{CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_DUPLEX},
+            System::Pipes::{CreateNamedPipeW, SetNamedPipeHandleState, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT},
+        };
+        let name = format!(r"\\.\pipe\Fy1Sync-BrowserKeys-Test-{}", std::process::id());
+        let wide_name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        let server = unsafe {
+            CreateNamedPipeW(
+                wide_name.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1, MAX_MESSAGE as u32, MAX_MESSAGE as u32, 5000, null(),
+            )
+        };
+        assert_ne!(server, INVALID_HANDLE_VALUE);
+        let client_name = wide_name.clone();
+        let worker = std::thread::spawn(move || {
+            let client = unsafe {
+                CreateFileW(
+                    client_name.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0, null(), OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    null_mut(),
+                )
+            };
+            assert_ne!(client, INVALID_HANDLE_VALUE);
+            let mode = PIPE_READMODE_MESSAGE | PIPE_WAIT;
+            assert_ne!(unsafe { SetNamedPipeHandleState(client, &mode, null(), null()) }, 0);
+            let req: serde_json::Value = native::read_message_for_test(client, Duration::from_secs(5)).unwrap();
+            assert_eq!(req["operation"], "Finish");
+            std::thread::sleep(Duration::from_millis(80));
+            native::write_message_for_test(client, &serde_json::json!({"value":"eA=="}), Duration::from_secs(5)).unwrap();
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(client); }
+        });
+        native::connect_for_test(server, Duration::from_secs(5)).unwrap();
+        native::write_message_for_test(server, &serde_json::json!({"operation":"Finish"}), Duration::from_secs(5)).unwrap();
+        let timed_out: Result<serde_json::Value> = native::read_message_for_test(server, Duration::from_millis(20));
+        assert_eq!(timed_out, Err(TIMEOUT));
+        let reply: serde_json::Value = native::read_message_for_test(server, Duration::from_secs(5)).unwrap();
+        assert_eq!(reply["value"], "eA==");
+        worker.join().unwrap();
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(server); }
     }
 }

@@ -110,12 +110,17 @@ const ENTRY_CHANNEL_NAMES = new Map([
   ['eslcounterstrike', 'eslcs'],
   ['eslcounterstrikeb', 'eslcsb'],
 ])
+/** YouTube multi-stage organizers often broadcast secondary stages on the primary YouTube channel. */
+const YOUTUBE_SHARED_CHANNEL_FALLBACKS = new Map([
+  ['eslcounterstrikeb', 'eslcs'],
+])
 
 /**
  * The channel an entry stands for among the event's channels on that platform, or null when it
  * cannot be told: the same name (`PGL_CS2` → pgl_cs2), else the one channel whose name contains
  * the entry's (`Gamers_Club` → gamersclubcs), else the event's only channel. Known registry
- * aliases require their exact channel among the event links, preserving the broadcast stage.
+ * aliases require their exact channel among the event links, preserving the broadcast stage,
+ * except when a YouTube secondary stage shares the organizer's multi-stage channel.
  * Other entries are never shortened to a channel inside them: `PGL 2` is not `PGL`.
  */
 export function matchChannel(entry: string, channels: readonly StreamChannel[]): StreamChannel | null {
@@ -127,6 +132,11 @@ export function matchChannel(entry: string, channels: readonly StreamChannel[]):
     const found = channels.filter(channel => rule(plain(channel.name)))
     if (found.length === 1) return found[0]!
     if (found.length > 1) return null
+  }
+  const youtubeShared = YOUTUBE_SHARED_CHANNEL_FALLBACKS.get(wanted)
+  if (youtubeShared) {
+    const found = channels.filter(channel => channel.platform === 'youtube' && plain(channel.name) === youtubeShared)
+    if (found.length === 1) return found[0]!
   }
   return !alias && channels.length === 1 ? channels[0]! : null
 }

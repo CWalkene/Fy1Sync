@@ -33,6 +33,7 @@ import type { ResolveDouyuRoom } from '../server/platforms/douyuRoom'
 import appPackage from '../package.json'
 import { HuyaOfficialStreamMatcher } from '../server/esports/huyaOfficialMatch'
 import { RelayScheduleService } from '../server/esports/relaySchedule'
+import type { NetworkContext } from '../server/networkPolicy'
 import type { Resolver } from '../server/safeFetch'
 import { DouyuReadCache } from '../server/douyu/readCache'
 import { SavedRoomsStore } from './savedRooms'
@@ -84,6 +85,7 @@ export interface BackendRuntimeOptions {
   roomMetadataCollector?: RoomMetadataCollector
   roomMetadataEnabled?: boolean
   esportsResolve?: Resolver
+  esportsNetwork?: (platform: 'youtube' | 'twitch') => NetworkContext
   onDiagnostic?: (event: string, error?: unknown, fields?: Record<string, unknown>) => void
 }
 
@@ -91,7 +93,7 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
   const lifetime = new AbortController()
   const api = new FeatureApi()
   const esports = new RelayScheduleService({ userDataDir: options.userDataDir, bundledLogoDir: options.bundledLogoDir,
-    version: appPackage.version, resolve: options.esportsResolve, onEvent: event => api.publish(event) })
+    version: appPackage.version, resolve: options.esportsResolve, network: options.esportsNetwork, onEvent: event => api.publish(event) })
   const huyaOfficial = new HuyaOfficialStreamMatcher({ userDataDir: options.userDataDir,
     version: appPackage.version, getSchedule: () => esports.getCs2Schedule() })
   let savedRooms: SavedRoomsStore
@@ -389,6 +391,7 @@ export function createBackendRuntime(options: BackendRuntimeOptions) {
     },
     refreshCs2ScheduleAfterVerification: args => esports.refreshCs2ScheduleAfterVerification(args),
     getStreamTitles: args => esports.getStreamTitles(args),
+    resolveScheduleYouTubeStream: args => esports.resolveScheduleYouTubeStream(args),
     setCs2ScheduleFocus: args => esports.setScheduleFocus(args),
     findHuyaOfficialStream: args => huyaOfficial.find(args),
     openAppReleasePage: async args => {

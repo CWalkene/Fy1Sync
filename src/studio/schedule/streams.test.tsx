@@ -73,4 +73,144 @@ describe('schedule streams', () => {
     fireEvent.error(icons()[0]!)
     expect(icons()).toHaveLength(1)
   })
+
+  it('resolves channel-level YouTube streams to the matched stage video before watching', async () => {
+    reply = schedule([
+      match('a', 'Team Falcons', [
+        { platform: 'twitch', entry: 'PGL', channel: 'pgl', url: 'https://www.twitch.tv/pgl', missing: null, videoId: null },
+        { platform: 'youtube', entry: 'PGL', channel: 'PGL', url: 'https://www.youtube.com/PGL/live', missing: null, videoId: null },
+      ]),
+      match('b', 'BB Team', [
+        { platform: 'twitch', entry: 'PGL_CS2', channel: 'pgl_cs2', url: 'https://www.twitch.tv/pgl_cs2', missing: null, videoId: null },
+        { platform: 'youtube', entry: 'PGL_CS2', channel: 'PGL', url: 'https://www.youtube.com/PGL/live', missing: null, videoId: null },
+      ]),
+    ])
+    invoke.mockImplementation(async (method: string) => {
+      if (method === 'getCs2Schedule') return { ok: true, value: reply }
+      if (method === 'resolveScheduleYouTubeStream') {
+        return {
+          ok: true,
+          value: {
+            status: 'matched',
+            url: 'https://www.youtube.com/watch?v=Vz0HzIrMyfA',
+            candidates: [
+              { videoId: 'wsOLGm305Dk', url: 'https://www.youtube.com/watch?v=wsOLGm305Dk', title: '[A] Team Falcons vs Rival', stage: 'A' },
+              { videoId: 'Vz0HzIrMyfA', url: 'https://www.youtube.com/watch?v=Vz0HzIrMyfA', title: '[B] BB Team vs Rival', stage: 'B' },
+            ],
+          },
+        }
+      }
+      return { ok: true, value: [] }
+    })
+    const onWatch = vi.fn(), onClose = vi.fn()
+    render(<ScheduleSheet onClose={onClose} onWatch={onWatch} />)
+    await settle()
+
+    const rowB = screen.getByRole('listitem', { name: 'BB Team 对 Rival' })
+    fireEvent.click(within(rowB).getByRole('button', { name: /YouTube/ }))
+    await settle()
+
+    expect(invoke).toHaveBeenCalledWith('resolveScheduleYouTubeStream', expect.objectContaining({
+      url: 'https://www.youtube.com/PGL/live',
+      teams: ['BB Team', 'Rival'],
+      secondary: true,
+    }))
+    expect(onWatch).toHaveBeenCalledWith('https://www.youtube.com/watch?v=Vz0HzIrMyfA')
+    expect(onClose).toHaveBeenCalled()
+  })
+
+  it('shows an inline stage picker when a YouTube channel runs multiple ambiguous stages', async () => {
+    reply = schedule([
+      match('a', 'Team Falcons', [
+        { platform: 'youtube', entry: 'PGL', channel: 'PGL', url: 'https://www.youtube.com/PGL/live', missing: null, videoId: null },
+      ]),
+    ])
+    invoke.mockImplementation(async (method: string) => {
+      if (method === 'getCs2Schedule') return { ok: true, value: reply }
+      if (method === 'resolveScheduleYouTubeStream') {
+        return {
+          ok: true,
+          value: {
+            status: 'ambiguous',
+            url: null,
+            candidates: [
+              { videoId: 'wsOLGm305Dk', url: 'https://www.youtube.com/watch?v=wsOLGm305Dk', title: '[A] PGL Major Day 1', stage: 'A' },
+              { videoId: 'Vz0HzIrMyfA', url: 'https://www.youtube.com/watch?v=Vz0HzIrMyfA', title: '[B] PGL Major Day 1', stage: 'B' },
+            ],
+          },
+        }
+      }
+      return { ok: true, value: [] }
+    })
+    const onWatch = vi.fn(), onClose = vi.fn()
+    render(<ScheduleSheet onClose={onClose} onWatch={onWatch} />)
+    await settle()
+
+    const row = screen.getByRole('listitem', { name: 'Team Falcons 对 Rival' })
+    fireEvent.click(within(row).getByRole('button', { name: /YouTube/ }))
+    await settle()
+
+    expect(onWatch).not.toHaveBeenCalled()
+    const picker = within(row).getByRole('group', { name: /YouTube 舞台选择/ })
+    fireEvent.click(within(picker).getByRole('button', { name: /\[B\] PGL Major Day 1/ }))
+    expect(onWatch).toHaveBeenCalledWith('https://www.youtube.com/watch?v=Vz0HzIrMyfA')
+    expect(onClose).toHaveBeenCalled()
+  })
+
+  it('re-resolves when a match videoId title clearly belongs to another concurrent live match', async () => {
+    reply = schedule([
+      match('a', 'Team Falcons', [
+        { platform: 'twitch', entry: 'PGL', channel: 'pgl', url: 'https://www.twitch.tv/pgl', missing: null, videoId: null },
+        { platform: 'youtube', entry: 'PGL', channel: null, url: 'https://www.youtube.com/watch?v=Vz0HzIrMyfA', missing: null, videoId: 'Vz0HzIrMyfA' },
+      ]),
+      {
+        ...match('b', 'BB Team', [
+          { platform: 'twitch', entry: 'PGL_CS2', channel: 'pgl_cs2', url: 'https://www.twitch.tv/pgl_cs2', missing: null, videoId: null },
+          { platform: 'youtube', entry: 'PGL', channel: null, url: 'https://www.youtube.com/watch?v=wsOLGm305Dk', missing: null, videoId: 'wsOLGm305Dk' },
+        ]),
+        teams: [{ name: 'BB Team', short: 'BB', logo: null }, { name: 'Nemiga Gaming', short: 'Nemiga', logo: null }],
+      },
+    ])
+    invoke.mockImplementation(async (method: string) => {
+      if (method === 'getCs2Schedule') return { ok: true, value: reply }
+      if (method === 'getStreamTitles') {
+        return {
+          ok: true,
+          value: [
+            { platform: 'youtube', channel: 'PGL', videoId: 'Vz0HzIrMyfA', title: '[B] BB Team vs. Nemiga Gaming', stage: 'B', live: null },
+            { platform: 'youtube', channel: 'PGL', videoId: 'wsOLGm305Dk', title: '[A] Team Falcons vs. Rival', stage: 'A', live: null },
+            { platform: 'twitch', channel: 'pgl', videoId: null, title: '[A] Team Falcons vs Rival', stage: 'A', live: true },
+          ],
+        }
+      }
+      if (method === 'resolveScheduleYouTubeStream') {
+        return {
+          ok: true,
+          value: {
+            status: 'matched',
+            url: 'https://www.youtube.com/watch?v=wsOLGm305Dk',
+            candidates: [
+              { videoId: 'Vz0HzIrMyfA', url: 'https://www.youtube.com/watch?v=Vz0HzIrMyfA', title: '[B] BB Team vs. Nemiga Gaming', stage: 'B' },
+              { videoId: 'wsOLGm305Dk', url: 'https://www.youtube.com/watch?v=wsOLGm305Dk', title: '[A] Team Falcons vs. Rival', stage: 'A' },
+            ],
+          },
+        }
+      }
+      return { ok: true, value: [] }
+    })
+    const onWatch = vi.fn(), onClose = vi.fn()
+    render(<ScheduleSheet onClose={onClose} onWatch={onWatch} />)
+    await settle()
+
+    const rowA = screen.getByRole('listitem', { name: 'Team Falcons 对 Rival' })
+    fireEvent.click(within(rowA).getByRole('button', { name: /YouTube/ }))
+    await settle()
+
+    expect(invoke).toHaveBeenCalledWith('resolveScheduleYouTubeStream', expect.objectContaining({
+      url: 'https://www.youtube.com/watch?v=Vz0HzIrMyfA',
+      stageHint: 'A',
+    }))
+    expect(onWatch).toHaveBeenCalledWith('https://www.youtube.com/watch?v=wsOLGm305Dk')
+    expect(onClose).toHaveBeenCalled()
+  })
 })

@@ -5,7 +5,7 @@ import { metadataConfig, SCHEDULE_RELAY_HOST } from '../config'
 import { diagnosticDetails } from '../errorDetails'
 import { httpErrorDetails } from '../httpError'
 import { classifyNetworkFailure } from '../networkFailure'
-import { directNetwork } from '../networkPolicy'
+import { directNetwork, type NetworkContext } from '../networkPolicy'
 import { PinnedDispatcherPool, safeFetch, type Resolver } from '../safeFetch'
 import type { Cs2ScheduleEvent } from '../../electron/featureContracts'
 import { atomicJson, object, readBody, readBounded, SCHEDULE_UNAVAILABLE, UPSTREAM_LIMITED } from './metadataIo'
@@ -14,7 +14,8 @@ import { fromRelaySchedule, parseRelaySchedule, type RelayLogo, type RelaySchedu
 import { scheduleArguments, scheduleFocusArguments, verificationRoundArgument } from './scheduleArguments'
 import { StreamTitles } from './streamTitles'
 import { LOGO_MAX_BYTES, readTeamLogo, writeRelayTeamLogo } from './teamLogos'
-import type { Cs2Schedule, StreamTitle, StreamTitleInput } from './types'
+import type { Cs2Schedule, ScheduleYouTubeResolveResult, StreamTitle, StreamTitleInput } from './types'
+import { YouTubeChannelStreams } from './youtubeChannelStreams'
 
 const DEFAULT_RELAY = `https://${SCHEDULE_RELAY_HOST}`
 const CACHE_FILE = 'relay-schedule.json'
@@ -79,6 +80,7 @@ interface Dependencies {
   now?: () => number
   request?: typeof fetch
   resolve?: Resolver
+  network?: (platform: StreamTitleInput['platform']) => NetworkContext
   onEvent?: (event: Cs2ScheduleEvent) => void
 }
 
@@ -89,6 +91,7 @@ export class RelayScheduleService {
   private readonly pool = new PinnedDispatcherPool({ connections: LOGO_CONCURRENCY })
   private readonly titlePool = new PinnedDispatcherPool()
   private readonly titles: StreamTitles
+  private readonly youtubeStages: YouTubeChannelStreams
   private readonly origin: URL
   private cache: Cache | null
   private timer: ReturnType<typeof setTimeout> | undefined
@@ -112,6 +115,11 @@ export class RelayScheduleService {
     this.directory = join(resolve(options.userDataDir), 'events')
     this.origin = new URL(scheduleRelayOrigin(relayOverride))
     this.titles = new StreamTitles(options, this.now, this.lifetime.signal, this.titlePool)
+    this.youtubeStages = new YouTubeChannelStreams({
+      request: options.request,
+      resolve: options.resolve,
+      network: options.network ? () => options.network!('youtube') : undefined,
+    }, this.now, this.lifetime.signal, this.titlePool)
     this.cache = this.load()
   }
 
@@ -305,6 +313,7 @@ export class RelayScheduleService {
   }
 
   getStreamTitles(raw: { streams: StreamTitleInput[] }): Promise<StreamTitle[]> { return this.titles.get(raw) }
+  resolveScheduleYouTubeStream(raw: unknown): Promise<ScheduleYouTubeResolveResult> { return this.youtubeStages.resolve(raw) }
   setScheduleFocus(raw: { eventPath: string | null }): { updated: true } {
     scheduleFocusArguments(raw)
     return { updated: true }
@@ -320,6 +329,6 @@ export class RelayScheduleService {
     clearTimeout(this.logoEventTimer)
     this.wantedLogos.clear()
     await Promise.all([this.pool.dispose(), this.titlePool.dispose()])
-    await Promise.allSettled([this.flight, this.titles.dispose(), ...this.logoFlights.values()])
+    await Promise.allSettled([this.flight, this.titles.dispose(), this.youtubeStages.dispose(), ...this.logoFlights.values()])
   }
 }

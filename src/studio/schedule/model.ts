@@ -7,7 +7,7 @@
  * title gives none, two live matches of one event are told apart by their channels.
  */
 
-import type { Cs2Match, Cs2Schedule, Cs2Stream, StreamTitle, StreamTitleInput } from '../../../electron/featureContracts'
+import type { Cs2Match, Cs2Schedule, Cs2Stream, Cs2Team, StreamTitle, StreamTitleInput } from '../../../electron/featureContracts'
 
 export interface EventGroup {
   /** The event's own page without the stage anchor, stable across refreshes. */
@@ -135,6 +135,102 @@ export const MISSING_TEXT: Record<NonNullable<Cs2Stream['missing']>, string> = {
 export function orderedStreams(match: Cs2Match): Cs2Stream[] {
   const rank = { youtube: 0, twitch: 1 } as const
   return [...match.streams].sort((a, b) => rank[a.platform] - rank[b.platform])
+}
+
+const SECONDARY_STREAM_RE = /(?:^|[^a-z0-9])(?:pgl_?cs2|eslcsb|esl[_ -]?counter[_ -]?strike[_ -]?b|stream[_ -]?b|stage[_ -]?b)(?:$|[^a-z0-9])|(?:[_ -](?:2|b))$/i
+const compact = (value: string): string => value.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
+
+function isSecondaryStream(stream: Cs2Stream): boolean {
+  return SECONDARY_STREAM_RE.test(stream.entry) || (stream.channel !== null && SECONDARY_STREAM_RE.test(stream.channel))
+}
+
+function teamTokens(team: Cs2Team): string[] {
+  const raw = [team.short, team.name].filter((item): item is string => Boolean(item && item.trim() && item !== 'TBD'))
+  const tokens = new Set<string>()
+  for (const item of raw) {
+    const cleaned = item.trim().toLowerCase()
+    const full = compact(cleaned)
+    if (full.length >= 2) tokens.add(full)
+    const stripped = compact(cleaned.replace(/\b(?:team|esports|gaming|clan|club|cs2|cs)\b/gi, ''))
+    if (stripped.length >= 2) tokens.add(stripped)
+  }
+  return [...tokens]
+}
+
+function titleMentionsTeam(title: string, team: Cs2Team): boolean {
+  const lower = title.toLowerCase()
+  const compactTitle = compact(title)
+  for (const token of teamTokens(team)) {
+    if (token.length <= 3 && /^[a-z0-9]+$/.test(token)) {
+      const boundary = new RegExp(`(?:^|[^a-z0-9])${token.split('').join('\\.?')}(?:$|[^a-z0-9])`, 'i')
+      if (boundary.test(lower)) return true
+    } else if (compactTitle.includes(token)) {
+      return true
+    }
+  }
+  return false
+}
+
+/** Infer whether a match belongs to the secondary or primary broadcast among concurrent live matches. */
+export function youtubeSecondaryHint(match: Cs2Match, siblingLiveMatches: readonly Cs2Match[]): boolean | null {
+  if (match.streams.some(isSecondaryStream)) return true
+  if (siblingLiveMatches.some((other) => other.id !== match.id && other.streams.some(isSecondaryStream))) return false
+  return null
+}
+
+/** Detect when a match's YouTube video title clearly belongs to a different concurrent live match. */
+export function youtubeTitleConflictsWithMatch(
+  title: string | null | undefined,
+  match: Cs2Match,
+  siblingLiveMatches: readonly Cs2Match[],
+): boolean {
+  if (!title) return false
+  if (titleMentionsTeam(title, match.teams[0]) || titleMentionsTeam(title, match.teams[1])) return false
+  return siblingLiveMatches.some((other) =>
+    other.id !== match.id
+    && titleMentionsTeam(title, other.teams[0])
+    && titleMentionsTeam(title, other.teams[1]))
+}
+
+/** Channel-level YouTube streams and conflicting video links need stage resolution before playback. */
+export function shouldResolveScheduleYouTube(
+  stream: Cs2Stream,
+  match: Cs2Match,
+  titles: ReadonlyMap<string, StreamTitle>,
+  siblingLiveMatches: readonly Cs2Match[],
+): boolean {
+  if (stream.platform !== 'youtube' || !stream.url) return false
+  if (!stream.videoId) return true
+  return youtubeTitleConflictsWithMatch(streamTitle(titles, stream)?.title, match, siblingLiveMatches)
+}
+
+/** Pick a stage hint from non-conflicting sibling streams (such as the match's Twitch feed). */
+export function streamStageHint(
+  match: Cs2Match,
+  target: Cs2Stream,
+  titles: ReadonlyMap<string, StreamTitle>,
+  conflict: boolean,
+): string | null {
+  const targetKey = streamKey(target)
+  for (const stream of match.streams) {
+    if (conflict && streamKey(stream) === targetKey) continue
+    const stage = streamTitle(titles, stream)?.stage
+    if (stage) return stage
+  }
+  return null
+}
+
+/** Add stage or channel context only when a match offers multiple streams on the same platform. */
+export function streamButtonLabel(
+  stream: Cs2Stream,
+  streams: readonly Cs2Stream[],
+  titles: ReadonlyMap<string, StreamTitle>,
+): string {
+  const base = PLATFORM_NAME[stream.platform]
+  const samePlatformCount = streams.filter((item) => item.platform === stream.platform).length
+  if (samePlatformCount <= 1) return base
+  const detail = stageLabel(streamTitle(titles, stream)?.stage) ?? stream.channel ?? stream.entry
+  return detail ? `${base} · ${detail}` : base
 }
 
 export const SCHEDULE_STALE_MS = 15 * 60_000

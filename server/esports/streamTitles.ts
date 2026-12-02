@@ -1,6 +1,7 @@
 import { metadataUserAgent } from '../appIdentity'
 import { metadataConfig } from '../config'
 import { FeatureApiError } from '../featureApiError'
+import type { NetworkContext } from '../networkPolicy'
 import { safeFetch, type PinnedDispatcherPool, type Resolver } from '../safeFetch'
 import { object, readJson } from './metadataIo'
 import { validEntry, validTwitchLogin } from './parser'
@@ -48,7 +49,7 @@ export function streamTitleArguments(raw: unknown): { streams: StreamTitleInput[
   return { streams }
 }
 
-interface Dependencies { version: string; request?: typeof fetch; resolve?: Resolver }
+interface Dependencies { version: string; request?: typeof fetch; resolve?: Resolver; network?: (platform: StreamTitleInput['platform']) => NetworkContext }
 
 export class StreamTitles {
   private readonly titles = new Map<string, { at: number; value: StreamTitle }>()
@@ -84,7 +85,7 @@ export class StreamTitles {
         : 'https://gql.twitch.tv/gql'
       const signal = AbortSignal.any([this.signal, AbortSignal.timeout(15_000)])
       const result = await safeFetch(url, metadataConfig(), { signal, resolve: this.options.resolve, dispatcherPool: this.pool,
-        fetchImpl: this.options.request,
+        fetchImpl: this.options.request, ...(this.options.network ? { network: this.options.network(stream.platform) } : {}),
         headers: { 'User-Agent': metadataUserAgent(this.options.version), Accept: 'application/json', 'Accept-Encoding': 'gzip',
           ...(stream.platform === 'twitch' ? { 'Client-ID': 'kimne78kx3ncx6brgo4mv6wki5h1ko', 'Content-Type': 'application/json' } : {}) },
         ...(stream.platform === 'twitch' ? { method: 'POST', body: JSON.stringify({ operationName: 'StreamTitle',

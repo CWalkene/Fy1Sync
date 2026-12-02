@@ -8,12 +8,13 @@ import { normalizeTournamentPath, queryTournamentTiers, type TournamentTier } fr
 import { cooldownRound, DispatchTurns, LiquipediaCoolingDown, LiquipediaRateLimit, pause, verificationNotBefore, VerificationRoundEnded } from './liquipediaRateLimit'
 import { channelLinksUrl, eventChannels, matchChannel, type EventChannels } from './streamChannels'
 import type { Cs2ScheduleEvent } from '../../electron/featureContracts'
-import type { Cs2Match, Cs2Schedule, StreamTitle, StreamTitleInput } from './types'
+import type { Cs2Match, Cs2Schedule, ScheduleYouTubeResolveResult, StreamTitle, StreamTitleInput } from './types'
 import { TeamLogoCache } from './teamLogos'
 import { diagnosticDetails } from '../errorDetails'
 import { atomicJson, liquipediaConfig, readBounded, readJson, SCHEDULE_UNAVAILABLE as UNAVAILABLE, UPSTREAM_LIMITED } from './metadataIo'
 import { scheduleArguments, scheduleFocusArguments, verificationRoundArgument } from './scheduleArguments'
 import { StreamTitles } from './streamTitles'
+import { YouTubeChannelStreams } from './youtubeChannelStreams'
 
 export { PARSE_INTERVAL_MS } from './liquipediaRateLimit'
 export { scheduleArguments, scheduleFocusArguments } from './scheduleArguments'
@@ -151,12 +152,14 @@ export class EsportsService {
   /** The event 赛程 shows, normalized; its crests are fetched right after the live ones. */
   private focus: string | null = null
   private readonly titles: StreamTitles
+  private readonly youtubeStages: YouTubeChannelStreams
   /** The channels linked from each event page, by normalized event path, in memory only. */
   private readonly channels = new Map<string, CachedChannels>()
   private readonly channelFlights = new Map<string, Promise<void>>()
   constructor(private readonly options: Dependencies) {
     this.now = options.now ?? Date.now
     this.titles = new StreamTitles(options, this.now, this.lifetime.signal, this.pool)
+    this.youtubeStages = new YouTubeChannelStreams({ request: options.request, resolve: options.resolve }, this.now, this.lifetime.signal, this.pool)
     this.disk = new ScheduleDisk(options.userDataDir)
     this.rateLimit = new LiquipediaRateLimit(options.userDataDir, this.now)
     this.turns = new DispatchTurns(this.rateLimit)
@@ -609,6 +612,9 @@ export class EsportsService {
   getStreamTitles(raw: { streams: StreamTitleInput[] }): Promise<StreamTitle[]> {
     return this.titles.get(raw)
   }
+  resolveScheduleYouTubeStream(raw: unknown): Promise<ScheduleYouTubeResolveResult> {
+    return this.youtubeStages.resolve(raw)
+  }
   async dispose(): Promise<void> {
     this.lifetime.abort()
     clearTimeout(this.tierTimer)
@@ -618,7 +624,7 @@ export class EsportsService {
     this.pendingEvents.clear()
     await this.logos?.dispose()
     await this.pool.dispose()
-    await Promise.allSettled([this.flight, this.tierFlight, this.titles.dispose(), ...this.channelFlights.values()])
+    await Promise.allSettled([this.flight, this.tierFlight, this.titles.dispose(), this.youtubeStages.dispose(), ...this.channelFlights.values()])
     this.channels.clear()
   }
 }

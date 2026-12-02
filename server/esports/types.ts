@@ -59,3 +59,22 @@ export interface HuyaOfficialMatch {
   title: string
   tournament?: string
 }
+export interface YouTubeStageCandidate {
+  videoId: string
+  url: string
+  title: string
+  stage: string | null
+}
+export interface ScheduleYouTubeResolveInput {
+  url: string
+  teams: [string, string]
+  teamShorts?: [string | null, string | null]
+  otherLiveTeams?: string[]
+  stageHint?: string | null
+  secondary?: boolean | null
+}
+export interface ScheduleYouTubeResolveResult {
+  status: 'matched' | 'ambiguous' | 'none'
+  url: string | null
+  candidates: YouTubeStageCandidate[]
+}

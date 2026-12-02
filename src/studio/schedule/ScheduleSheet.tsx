@@ -15,9 +15,9 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { apiClient } from '../../app/apiClient'
-import type { Cs2Match, Cs2Schedule, Cs2Stream, StreamTitle } from '../../../electron/featureContracts'
+import type { Cs2Match, Cs2Schedule, Cs2Stream, StreamTitle, YouTubeStageCandidate } from '../../../electron/featureContracts'
 import { Icon, Sheet, SideTabs } from '../kit'
-import { createRefreshThrottle, eventPath, formatFullStart, formatStart, formatUtcOffset, groupEvents, isBeijingTimeZone, isScheduleOvernight, isScheduleStale, matchStage, MISSING_TEXT, orderedStreams, PLATFORM_NAME, streamKey, streamTitle, tierLabel, titleKey, titleRequests, type EventGroup } from './model'
+import { createRefreshThrottle, eventPath, formatFullStart, formatStart, formatUtcOffset, groupEvents, isBeijingTimeZone, isScheduleOvernight, isScheduleStale, matchStage, MISSING_TEXT, orderedStreams, PLATFORM_NAME, shouldResolveScheduleYouTube, stageLabel, streamButtonLabel, streamKey, streamStageHint, streamTitle, tierLabel, titleKey, titleRequests, youtubeSecondaryHint, youtubeTitleConflictsWithMatch, type EventGroup } from './model'
 import { lastSchedule, onSchedule, readSchedule, refreshScheduleAfterVerification, scheduleChanged } from './store'
 import './schedule.css'
 import { useRemembered } from '../../app/remembered'
@@ -45,10 +45,17 @@ export function ScheduleSheet({ onClose, onWatch }: {
   const [eventKey, setEventKey] = useRemembered<string | null>('schedule:event', null)
   const [titles, setTitles] = useRemembered<Map<string, StreamTitle>>('schedule:titles', new Map())
   const [now, setNow] = useState(Date.now)
+  const [resolvingStream, setResolvingStream] = useState<{ matchId: string; key: string } | null>(null)
+  const [stagePicker, setStagePicker] = useState<{
+    matchId: string
+    candidates: YouTubeStageCandidate[]
+    reason: 'ambiguous' | 'conflict'
+  } | null>(null)
   const alive = useRef(true)
   const refreshingRef = useRef(false)
   const refreshThrottle = useRef(createRefreshThrottle())
   const titleRun = useRef(0)
+  const resolveRun = useRef(0)
 
   const read = async (refresh: boolean): Promise<void> => {
     let completeThrottle: ((completedAt?: number) => void) | null = null
@@ -154,11 +161,65 @@ export function ScheduleSheet({ onClose, onWatch }: {
     })
   }, [requestKey])
 
-  // The pick closes the sheet at once; 添加直播间 or the source chip behind it shows the load.
-  const watch = (stream: Cs2Stream): void => {
-    if (!stream.url) return
-    onWatch(stream.url)
+  useEffect(() => {
+    resolveRun.current++
+    setResolvingStream(null)
+    setStagePicker(null)
+  }, [current?.key])
+
+  const openStreamUrl = (url: string): void => {
+    onWatch(url)
     onClose()
+  }
+
+  // The pick closes the sheet at once; channel-level or conflicting YouTube streams resolve their stage first.
+  const watch = async (match: Cs2Match, stream: Cs2Stream): Promise<void> => {
+    if (!stream.url) return
+    const siblingLive = current?.live ?? []
+    if (!shouldResolveScheduleYouTube(stream, match, titles, siblingLive)) {
+      openStreamUrl(stream.url)
+      return
+    }
+    const key = streamKey(stream)
+    const run = ++resolveRun.current
+    const conflict = Boolean(stream.videoId)
+      && youtubeTitleConflictsWithMatch(streamTitle(titles, stream)?.title, match, siblingLive)
+    const otherLiveTeams = [...new Set(
+      siblingLive
+        .filter((other) => other.id !== match.id)
+        .flatMap((other) => other.teams.flatMap((team) => [team.name, team.short]))
+        .filter((name): name is string => Boolean(name && name.trim() && name !== 'TBD')),
+    )].slice(0, 32)
+    setResolvingStream({ matchId: match.id, key })
+    setStagePicker(null)
+    try {
+      const result = await apiClient.feature('resolveScheduleYouTubeStream', {
+        url: stream.url,
+        teams: [match.teams[0].name, match.teams[1].name],
+        teamShorts: [match.teams[0].short, match.teams[1].short],
+        ...(otherLiveTeams.length ? { otherLiveTeams } : {}),
+        stageHint: streamStageHint(match, stream, titles, conflict),
+        secondary: youtubeSecondaryHint(match, siblingLive),
+      })
+      if (!alive.current || run !== resolveRun.current) return
+      if (result.ok && result.value.status === 'matched' && result.value.url) {
+        openStreamUrl(result.value.url)
+        return
+      }
+      if (result.ok && result.value.status === 'ambiguous' && result.value.candidates.length > 0) {
+        setStagePicker({
+          matchId: match.id,
+          candidates: result.value.candidates,
+          reason: conflict ? 'conflict' : 'ambiguous',
+        })
+        return
+      }
+      openStreamUrl(stream.url)
+    } catch {
+      if (alive.current && run === resolveRun.current) openStreamUrl(stream.url)
+    } finally {
+      if (alive.current && run === resolveRun.current) setResolvingStream(null)
+    }
   }
 
   const tabs = events.map((group) => {
@@ -204,7 +265,16 @@ export function ScheduleSheet({ onClose, onWatch }: {
         ) : (
           <SideTabs label="赛事" value={current?.key ?? ''} onChange={setEventKey} tabs={tabs}>
             {current && (
-              <EventPane group={current} titles={titles} now={now} onWatch={watch} />
+              <EventPane
+                group={current}
+                titles={titles}
+                now={now}
+                resolvingStream={resolvingStream}
+                stagePicker={stagePicker}
+                onWatch={(match, stream) => void watch(match, stream)}
+                onPickStage={openStreamUrl}
+                onDismissStagePicker={() => setStagePicker(null)}
+              />
             )}
           </SideTabs>
         )}
@@ -270,11 +340,15 @@ function LiquipediaVerification({ attempt, waiting, now, onRetry }: {
   </div>
 }
 
-function EventPane({ group, titles, now, onWatch }: {
+function EventPane({ group, titles, now, resolvingStream, stagePicker, onWatch, onPickStage, onDismissStagePicker }: {
   group: EventGroup
   titles: ReadonlyMap<string, StreamTitle>
   now: number
-  onWatch: (stream: Cs2Stream) => void
+  resolvingStream: { matchId: string; key: string } | null
+  stagePicker: { matchId: string; candidates: YouTubeStageCandidate[]; reason: 'ambiguous' | 'conflict' } | null
+  onWatch: (match: Cs2Match, stream: Cs2Stream) => void
+  onPickStage: (url: string) => void
+  onDismissStagePicker: () => void
 }): React.ReactNode {
   const sections: { id: keyof Pick<EventGroup, 'live' | 'upcoming' | 'finished'>; label: string }[] = [
     { id: 'live', label: '进行中' },
@@ -294,7 +368,12 @@ function EventPane({ group, titles, now, onWatch }: {
           <ul className="sched-list">
             {group[section.id].map((match) => (
               <MatchRow key={match.id} match={match} titles={titles} now={now}
-                siblingsLive={group.live.length} onWatch={onWatch} />
+                siblingsLive={group.live.length}
+                resolvingKey={resolvingStream?.matchId === match.id ? resolvingStream.key : null}
+                stagePicker={stagePicker?.matchId === match.id ? stagePicker : null}
+                onWatch={(stream) => onWatch(match, stream)}
+                onPickStage={onPickStage}
+                onDismissStagePicker={onDismissStagePicker} />
             ))}
           </ul>
         </section>
@@ -303,12 +382,16 @@ function EventPane({ group, titles, now, onWatch }: {
   )
 }
 
-function MatchRow({ match, titles, now, siblingsLive, onWatch }: {
+function MatchRow({ match, titles, now, siblingsLive, resolvingKey, stagePicker, onWatch, onPickStage, onDismissStagePicker }: {
   match: Cs2Match
   titles: ReadonlyMap<string, StreamTitle>
   now: number
   siblingsLive: number
+  resolvingKey: string | null
+  stagePicker: { candidates: YouTubeStageCandidate[]; reason: 'ambiguous' | 'conflict' } | null
   onWatch: (stream: Cs2Stream) => void
+  onPickStage: (url: string) => void
+  onDismissStagePicker: () => void
 }): React.ReactNode {
   const [left, right] = match.teams
   const stage = matchStage(match, titles, siblingsLive)
@@ -356,21 +439,53 @@ function MatchRow({ match, titles, now, siblingsLive, onWatch }: {
         {streams.length === 0
           ? <span className="muted">未登记直播</span>
           : streams.map((stream, index) => {
+            const key = streamKey(stream)
             const known = streamTitle(titles, stream)
             const off = known?.live === false
             const name = stream.channel ?? stream.entry
+            const resolving = resolvingKey === key
             // One obvious choice per live match: the first playable stream.
             const primary = match.state === 'live' && !off && index === streams.findIndex((item) => item.url && streamTitle(titles, item)?.live !== false)
             return (
-              <button key={streamKey(stream)} type="button" className={primary ? 'btn-solid small' : 'btn-quiet small'}
-                disabled={!stream.url} onClick={() => onWatch(stream)}
+              <button key={key} type="button" className={primary ? 'btn-solid small' : 'btn-quiet small'}
+                disabled={!stream.url || resolving} onClick={() => onWatch(stream)}
                 aria-label={`在 ${PLATFORM_NAME[stream.platform]} 观看 ${label}（${name}）`}
                 title={stream.missing ? MISSING_TEXT[stream.missing] : `${PLATFORM_NAME[stream.platform]} · ${name}${off ? ' · 未在直播' : ''}`}>
-                {PLATFORM_NAME[stream.platform]}
+                {resolving ? '匹配舞台…' : streamButtonLabel(stream, streams, titles)}
               </button>
             )
           })}
       </div>
+      {stagePicker && (
+        <div className="match-stage-picker" role="group" aria-label={`${label} YouTube 舞台选择`}>
+          <div className="match-stage-picker-head">
+            <span className="muted">
+              {stagePicker.reason === 'conflict'
+                ? '原 YouTube 链接与本场对阵不符，请选择该频道正在直播的舞台：'
+                : stagePicker.candidates.length === 1
+                  ? '该频道当前仅检测到以下直播，请确认是否为目标舞台：'
+                  : '该 YouTube 频道正在同时直播多个舞台，请选择：'}
+            </span>
+            <button type="button" className="btn-quiet small" onClick={onDismissStagePicker}>取消</button>
+          </div>
+          <div className="match-stage-picker-list">
+            {stagePicker.candidates.map((candidate) => {
+              const badge = stageLabel(candidate.stage)
+              return (
+                <button
+                  key={candidate.videoId}
+                  type="button"
+                  className="match-stage-option"
+                  onClick={() => onPickStage(candidate.url)}
+                >
+                  {badge && <span className="match-stage">{badge}</span>}
+                  <span className="match-stage-option-title">{candidate.title || candidate.videoId}</span>
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      )}
     </li>
   )
 }

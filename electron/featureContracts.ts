@@ -9,7 +9,7 @@ import type { DouyuRoomInsights, DouyuFollowedRooms, DouyuBadgeAges, DouyuMonthl
 import type { AppUpdateState } from './appUpdateService'
 import type { OnlineUpdateKind, OnlineUpdateSourceId, OnlineUpdateState } from './onlineUpdateContracts'
 import { BACKEND_METHODS, type BackendMethods } from './backendContracts'
-import type { Cs2Schedule, HuyaOfficialLookupInput, HuyaOfficialMatch, StreamTitle, StreamTitleInput } from '../server/esports/types'
+import type { Cs2Schedule, HuyaOfficialLookupInput, HuyaOfficialMatch, ScheduleYouTubeResolveInput, ScheduleYouTubeResolveResult, StreamTitle, StreamTitleInput } from '../server/esports/types'
 import type { DouyuWatchPlaybackReport, DouyuWatchState } from '../server/douyu/watchTypes'
 import type { DouyuLotterySnapshot } from '../server/douyu/douyuLotteryTypes'
 import { BILIBILI_LOTTERY_METHODS, type BilibiliLotteryMethods } from '../src/core/bilibiliLottery'
@@ -18,7 +18,7 @@ import type { BilibiliRoomSnapshot, BilibiliWatchEvidenceStatus } from '../serve
 import type { DouyinLotterySnapshot, DouyinLotteryTarget } from '../src/core/douyinLottery'
 import type { ClientToServerMessage } from '../sync-relay/protocol'
 import type { PeerSyncTransportStatus } from './peerSyncService'
-export type { Cs2Schedule, Cs2Match, Cs2Team, Cs2Stream, HuyaOfficialLookupInput, HuyaOfficialMatch, StreamTitle, StreamTitleInput } from '../server/esports/types'
+export type { Cs2Schedule, Cs2Match, Cs2Team, Cs2Stream, HuyaOfficialLookupInput, HuyaOfficialMatch, ScheduleYouTubeResolveInput, ScheduleYouTubeResolveResult, StreamTitle, StreamTitleInput, YouTubeStageCandidate } from '../server/esports/types'
 
 /** This context is constructed by trusted IPC, never read from renderer arguments. */
 export interface FeatureCallContext { readonly senderId?: number }
@@ -66,6 +66,7 @@ export interface FeatureMethods extends BackendMethods, BilibiliLotteryMethods {
   openLiquipediaVerification: { args: undefined; result: { opened: true } }
   refreshCs2ScheduleAfterVerification: { args: { round: string }; result: Cs2Schedule }
   getStreamTitles: { args: { streams: StreamTitleInput[] }; result: StreamTitle[] }
+  resolveScheduleYouTubeStream: { args: ScheduleYouTubeResolveInput; result: ScheduleYouTubeResolveResult }
   /** The event 赛程 shows, as a Liquipedia path; its missing crests are fetched next. */
   setCs2ScheduleFocus: { args: { eventPath: string | null }; result: { updated: true } }
   findHuyaOfficialStream: { args: HuyaOfficialLookupInput; result: HuyaOfficialMatch | null }
@@ -139,7 +140,7 @@ export type FeatureMethod = keyof FeatureMethods
 /** One whitelist shared by preload and the feature dispatcher. */
 export const FEATURE_METHODS = [
   ...BACKEND_METHODS,
-  'getCs2Schedule', 'openLiquipediaVerification', 'refreshCs2ScheduleAfterVerification', 'getStreamTitles', 'setCs2ScheduleFocus', 'findHuyaOfficialStream',
+  'getCs2Schedule', 'openLiquipediaVerification', 'refreshCs2ScheduleAfterVerification', 'getStreamTitles', 'resolveScheduleYouTubeStream', 'setCs2ScheduleFocus', 'findHuyaOfficialStream',
   'listSavedRooms', 'saveRoom', 'setSavedRoomNotify', 'setSavedRoomSystemNotice', 'setSavedRoomsPanelOpen', 'removeSavedRoom', 'reorderSavedRooms', 'refreshSavedRooms',
   'activateDouyuRoom', 'getDanmakuFeatures', 'setDanmakuPreferences', 'setMessageAffixes',
   'queryDanmakuHistory', 'queryDanmakuFavorites', 'addDanmakuFavorite', 'updateDanmakuFavorite', 'removeDanmakuFavorite',

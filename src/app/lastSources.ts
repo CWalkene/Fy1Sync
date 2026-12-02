@@ -1,5 +1,5 @@
 import { parseSourceInput } from '../core/mediaSources'
-import { savedRoomInput } from '../core/savedRoomIdentity'
+import { isYouTubeVideoKey, savedRoomInput, savedRoomKey } from '../core/savedRoomIdentity'
 import type { MediaDescriptor, PlatformId, SourceRole } from '../core/types'
 
 export const LAST_SOURCES_STORAGE_KEY = 'stream-sync.last-sources.v1'
@@ -42,7 +42,8 @@ export function lastSource(descriptor: MediaDescriptor): LastSource | null {
   if (descriptor.platform === 'file' || descriptor.kind === 'file') return null
   const parsed = parseSourceInput(descriptor.input)
   const platform = descriptor.platform ?? (parsed.ok ? parsed.platform : 'direct')
-  const input = platform === 'youtube' && /^UC[A-Za-z0-9_-]{22}$/.test(descriptor.sourceRoom ?? '')
+  const keepYouTubeVideo = platform === 'youtube' && isYouTubeVideoKey(savedRoomKey('youtube', descriptor.input))
+  const input = platform === 'youtube' && !keepYouTubeVideo && /^UC[A-Za-z0-9_-]{22}$/.test(descriptor.sourceRoom ?? '')
     ? `https://www.youtube.com/channel/${descriptor.sourceRoom}/live` : descriptor.input
   return validate({
     input,

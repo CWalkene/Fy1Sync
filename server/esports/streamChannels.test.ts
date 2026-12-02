@@ -67,6 +67,7 @@ describe('pairing an entry with a channel', () => {
     expect(matchChannel('ESL_Counter-Strike', channels.twitch)?.url).toBe('https://www.twitch.tv/eslcs')
     expect(matchChannel('ESL_Counter-Strike_B', channels.twitch)?.url).toBe('https://www.twitch.tv/eslcsb')
     expect(matchChannel('ESL_Counter-Strike', channels.youtube)?.url).toBe('https://www.youtube.com/ESLCS/live')
+    expect(matchChannel('ESL_Counter-Strike_B', channels.youtube)?.url).toBe('https://www.youtube.com/ESLCS/live')
     expect(matchChannel('ESL_Counter-Strike_B', [twitch('eslcs'), twitch('cs2_maincast')])).toBeNull()
     expect(matchChannel('ESL_Counter-Strike_B', [twitch('eslcs')])).toBeNull()
     expect(matchChannel('ESL_Counter-Strike', [twitch('not_eslcs'), twitch('cs2_maincast')])).toBeNull()

@@ -844,6 +844,7 @@ async function start(): Promise<void> {
       return { ...structuredClone(fixture), collectedAt: Date.now() }
     } : undefined,
     esportsResolve: offlineE2e ? async () => ['93.184.216.34'] : undefined,
+    esportsNetwork: platform => network.mediaContext(platform),
     ffmpegPath: () => locateTool('ffmpeg', toolSettings, process.env, toolContext),
     ffprobePath: () => locateTool('ffprobe', toolSettings, process.env, toolContext),
     buffer,

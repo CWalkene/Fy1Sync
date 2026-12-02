@@ -5,7 +5,7 @@ import type { ChildProcess, SpawnOptions } from 'node:child_process'
 import type { Readable, Writable } from 'node:stream'
 import { CookieStore, filterStorableBrowserCookies, hasAuthenticationCookies, isLoginPlatform, isStorableBrowserCookie, LOGIN_PLATFORMS, douyinBrowserCookieFingerprint, validAccountIdentity } from './cookies'
 import type { BrowserCookie, BrowserAccountIdentity, CookieHeaderPlatform, CookieStoreOptions, LoginBrowserKind, LoginCookieSession, LoginPlatform, LoginResult, LoginStatus, TemporaryCookieControls, YoutubeCookieSession } from './cookies'
-import { assertRegularPath, containedPath, powershellEnvironment } from './privateStorage'
+import { assertRegularPath, containedPath, powershellEnvironment, windowsTaskkillExecutable } from './privateStorage'
 import type { EmbeddedLoginDriver } from './embeddedLoginContracts'
 import { diagnosticDetails } from '../server/errorDetails'
 import { douyinCookieFingerprint, parseDouyinSigningSnapshot, type DouyinSigningLookup, type DouyinSigningMaterial, type DouyinSigningSnapshot } from '../server/douyin/signingMaterial'
@@ -202,7 +202,7 @@ export class ChromeLoginDriver implements BrowserLoginDriver {
     if (child.exitCode !== null || child.signalCode !== null || !child.pid) return
     if (this.platform === 'win32') {
       await new Promise<void>(resolve => {
-        const killer = this.spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { shell: false, windowsHide: true, stdio: 'ignore' })
+        const killer = this.spawn(windowsTaskkillExecutable(), ['/PID', String(child.pid), '/T', '/F'], { shell: false, windowsHide: true, stdio: 'ignore' })
         const timer = setTimeout(() => { killer.kill(); resolve() }, 5_000)
         const finish = () => { clearTimeout(timer); resolve() }
         killer.once('error', finish)

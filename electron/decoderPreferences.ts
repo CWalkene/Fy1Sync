@@ -1,8 +1,9 @@
-import { closeSync, fstatSync, openSync, readSync } from 'node:fs'
+import { closeSync, existsSync, fstatSync, openSync, readSync } from 'node:fs'
 import { mkdir, open, rename, rm } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { isDirectCompositionMode, type DirectCompositionMode } from './windowsPresentation'
+import { assertRegularPath, containedPath } from './privateStorage'
 
 export { isDirectCompositionMode, type DirectCompositionMode }
 
@@ -44,10 +45,12 @@ export function isDecoderMode(value: unknown): value is DecoderMode {
 }
 
 /** Synchronous and bounded because Chromium switches must be set before app ready. */
-function readBoundedJsonObject(file: string): Record<string, unknown> | null {
+function readBoundedJsonObject(directory: string, file: string): Record<string, unknown> | null {
   let fd: number | undefined
   try {
-    fd = openSync(file, 'r')
+    const safeFile = containedPath(directory, file)
+    assertRegularPath(safeFile, false)
+    fd = openSync(safeFile, 'r')
     const stat = fstatSync(fd)
     if (!stat.isFile() || stat.size > MAX_BYTES) return null
     const buffer = Buffer.alloc(MAX_BYTES + 1)
@@ -65,14 +68,14 @@ function readBoundedJsonObject(file: string): Record<string, unknown> | null {
   finally { if (fd !== undefined) closeSync(fd) }
 }
 
-function readMode(file: string): DecoderMode {
-  const entry = readBoundedJsonObject(file)
+function readMode(directory: string, file: string): DecoderMode {
+  const entry = readBoundedJsonObject(directory, file)
   if (!entry) return 'auto'
   return Object.keys(entry).length === 2 && entry.version === 1 && isDecoderMode(entry.mode) ? entry.mode : 'auto'
 }
 
-function readDirectComposition(file: string): DirectCompositionMode {
-  const entry = readBoundedJsonObject(file)
+function readDirectComposition(directory: string, file: string): DirectCompositionMode {
+  const entry = readBoundedJsonObject(directory, file)
   if (!entry) return 'auto'
   return Object.keys(entry).length === 2 && entry.version === 1 && isDirectCompositionMode(entry.directComposition)
     ? entry.directComposition
@@ -86,14 +89,19 @@ async function writePreferenceFile(
   payload: PersistedPreferenceRecord,
 ): Promise<void> {
   await mkdir(directory, { recursive: true })
-  const temporary = join(directory, `.decoder-preferences-${randomUUID()}.tmp`)
+  assertRegularPath(directory, true)
+  const target = containedPath(directory, file)
+  if (existsSync(target)) assertRegularPath(target, false)
+  const temporary = containedPath(directory, join(directory, `.decoder-preferences-${randomUUID()}.tmp`))
   try {
     const handle = await open(temporary, 'wx', 0o600)
     try {
+      assertRegularPath(temporary, false)
       await handle.writeFile(JSON.stringify(payload) + '\n', 'utf8')
       await handle.sync()
     } finally { await handle.close() }
-    await rename(temporary, file)
+    assertRegularPath(temporary, false)
+    await rename(temporary, target)
   } finally { await rm(temporary, { force: true }).catch(() => {}) }
 }
 
@@ -119,9 +127,9 @@ export class DecoderPreferences implements DecoderPreferencesService {
   ) {
     this.file = join(directory, DECODER_PREFERENCES_FILE)
     this.presentationFile = join(directory, PRESENTATION_PREFERENCES_FILE)
-    this.mode = readMode(this.file)
+    this.mode = readMode(directory, this.file)
     this.effectiveMode = forcedByCommandLine ? 'software' : this.mode
-    this.directComposition = readDirectComposition(this.presentationFile)
+    this.directComposition = readDirectComposition(directory, this.presentationFile)
     this.effectiveDirectComposition = directCompositionForcedByCommandLine ? 'disabled' : this.directComposition
   }
 

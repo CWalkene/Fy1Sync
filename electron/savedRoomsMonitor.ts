@@ -52,8 +52,22 @@ export class SavedRoomsMonitor {
   }
 
   changed(): void {
+    this.pruneRemovedRoomState()
     this.options.changed(this.options.store.list())
     this.schedule(0)
+  }
+
+  private pruneRemovedRoomState(): void {
+    const activeKeys = new Set<string>()
+    for (const room of this.options.store.peek()) {
+      activeKeys.add(this.key(room))
+    }
+    for (const key of this.flights.keys()) activeKeys.add(key)
+    for (const map of [this.nextAt, this.failures, this.lastLiveAt, this.lastLiveStartedAt]) {
+      for (const key of map.keys()) {
+        if (!activeKeys.has(key)) map.delete(key)
+      }
+    }
   }
 
   async refresh(args?: { id?: string }, automatic = false): Promise<SavedRoom[]> {

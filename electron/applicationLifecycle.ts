@@ -24,8 +24,11 @@ export class ApplicationLifecycle {
   private shutdown: Promise<void> | undefined
   private requested = false
   private stopping = false
+  private timedOut = false
 
   constructor(private readonly options: LifecycleOptions) {}
+
+  get shutdownTimedOut(): boolean { return this.timedOut }
 
   activate(): Promise<void> {
     if (this.stopping) return Promise.resolve()
@@ -76,6 +79,7 @@ export class ApplicationLifecycle {
           }),
         ])
         if (outcome === 'timed-out') {
+          this.timedOut = true
           void work.catch(() => {})
           this.options.onShutdownTimeout?.()
         }

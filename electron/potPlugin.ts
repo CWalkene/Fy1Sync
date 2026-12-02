@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, open, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, open, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { inflateRawSync } from 'node:zlib'
+import { privateDirectory } from './privateStorage'
 
 export const BGUTIL_PLUGIN_SHA256 = 'a26b980bf6d8e8400d8f21445daa4d8381bf6183d20f0be309391f86b31e27ef'
 const ARCHIVE_NAME = 'bgutil-ytdlp-pot-provider.zip'
@@ -10,8 +11,15 @@ const MAX_ARCHIVE_BYTES = 16 * 1_048_576
 const MAX_SOURCE_BYTES = 1_048_576
 const SOURCE_NAMES = ['getpot_bgutil.py', 'getpot_bgutil_script.py'] as const
 const ENTRY_NAMES = SOURCE_NAMES.map(name => `yt_dlp_plugins/extractor/${name}`)
+const POT_TEMP_PREFIX = 'stream-syncer-pot-'
 
 export interface PrivatePotPlugin { pluginDir: string; dispose: () => Promise<void> }
+export interface PreparePotPluginOptions {
+  /** Store temp extraction directories under `<userDataDir>/provider-cache/pot-tmp/` when provided. */
+  userDataDir?: string
+  /** Packaged builds require the SHA-256 verified archive rather than an unverified expanded directory. */
+  requireVerifiedArchive?: boolean
+}
 
 function invalid(): never { throw new Error('Invalid PO token script plugin') }
 
@@ -107,11 +115,11 @@ async function boundedFile(root: string, relative: string, limit: number): Promi
 }
 
 /** Build a private namespace containing no HTTP provider, without modifying the installation. */
-export async function prepareScriptOnlyPotPlugin(pluginDir: string): Promise<PrivatePotPlugin> {
+export async function prepareScriptOnlyPotPlugin(pluginDir: string, options: PreparePotPluginOptions = {}): Promise<PrivatePotPlugin> {
   let temporary: string | undefined
   let tempBase: string | undefined
   const cleanup = async () => {
-    if (temporary && tempBase && path.dirname(temporary) === tempBase && path.basename(temporary).startsWith('stream-syncer-pot-')) {
+    if (temporary && tempBase && path.dirname(temporary) === tempBase && path.basename(temporary).startsWith(POT_TEMP_PREFIX)) {
       await rm(temporary, { recursive: true, force: true })
     }
   }
@@ -129,13 +137,17 @@ export async function prepareScriptOnlyPotPlugin(pluginDir: string): Promise<Pri
       if (createHash('sha256').update(archive).digest('hex') !== BGUTIL_PLUGIN_SHA256) invalid()
       files = readScriptOnlyPluginZip(archive)
     } else {
+      if (options.requireVerifiedArchive) invalid()
       const namespace = path.basename(sourceRoot) === 'yt_dlp_plugins' ? '' : 'yt_dlp_plugins'
       files = new Map(await Promise.all(ENTRY_NAMES.map(async (entry, index) => [entry,
         await boundedFile(sourceRoot, path.join(namespace, 'extractor', SOURCE_NAMES[index]!), MAX_SOURCE_BYTES),
       ] as const)))
     }
-    tempBase = await realpath(os.tmpdir())
-    temporary = await mkdtemp(path.join(tempBase, 'stream-syncer-pot-'))
+    const baseDir = options.userDataDir
+      ? privateDirectory(options.userDataDir, path.join(options.userDataDir, 'provider-cache', 'pot-tmp'))
+      : os.tmpdir()
+    tempBase = await realpath(baseDir)
+    temporary = await mkdtemp(path.join(tempBase, POT_TEMP_PREFIX))
     const destination = path.join(temporary, 'script', 'yt_dlp_plugins', 'extractor')
     await mkdir(destination, { recursive: true, mode: 0o700 })
     for (const name of SOURCE_NAMES) await writeFile(path.join(destination, name), files.get(`yt_dlp_plugins/extractor/${name}`)!, { mode: 0o600, flag: 'wx' })
@@ -144,4 +156,32 @@ export async function prepareScriptOnlyPotPlugin(pluginDir: string): Promise<Pri
     await cleanup()
     throw new Error('PO token 脚本插件不可用')
   }
+}
+
+async function sweepPotTempBase(directory: string): Promise<number> {
+  let removed = 0
+  try {
+    const base = await realpath(directory)
+    const entries = await readdir(base)
+    for (const name of entries) {
+      if (!name.startsWith(POT_TEMP_PREFIX)) continue
+      const candidate = path.join(base, name)
+      try {
+        const info = await lstat(candidate)
+        if (!info.isDirectory() || info.isSymbolicLink()) continue
+        await rm(candidate, { recursive: true, force: true })
+        removed++
+      } catch { /* Leave busy or inaccessible temp directories intact. */ }
+    }
+  } catch { /* Missing or unreadable base directory is non-fatal. */ }
+  return removed
+}
+
+/** Clean up orphaned POT plugin temp directories from both userData and legacy os.tmpdir(). */
+export async function cleanupOrphanPotTempDirs(userDataDir?: string): Promise<number> {
+  let removed = await sweepPotTempBase(os.tmpdir())
+  if (userDataDir) {
+    removed += await sweepPotTempBase(path.join(path.resolve(userDataDir), 'provider-cache', 'pot-tmp'))
+  }
+  return removed
 }

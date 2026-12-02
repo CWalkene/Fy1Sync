@@ -837,12 +837,24 @@ describe('display identity of a saved login', () => {
     })
     expect(tempContent).toContain('encrypted-login')
 
-    // 3. Insecure basic_text backend gracefully falls back to plaintext Netscape format.
+    // 3. Insecure basic_text backend refuses silent plaintext downgrade when encryption is required.
     const basicStore = new CookieStore(root, {
       now: () => now,
       protection: { ...protection, getSelectedStorageBackend: () => 'basic_text' },
     })
-    basicStore.write('bilibili', [
+    expect(() => basicStore.write('bilibili', [
+      cookie({ domain: '.bilibili.com', name: 'DedeUserID', value: '42' }),
+      cookie({ domain: '.bilibili.com', name: 'SESSDATA', value: 'plain-fallback' }),
+    ])).toThrow(expect.objectContaining({ code: 'cookie-protection-unavailable' }))
+    expect(fs.existsSync(path.join(root, LOGIN_COOKIES_DIR, 'bilibili.txt'))).toBe(false)
+
+    // Explicit opt-out still allows plaintext writes for test/dev compatibility.
+    const optOutStore = new CookieStore(root, {
+      now: () => now,
+      protection: { ...protection, getSelectedStorageBackend: () => 'basic_text' },
+      requireEncryption: false,
+    })
+    optOutStore.write('bilibili', [
       cookie({ domain: '.bilibili.com', name: 'DedeUserID', value: '42' }),
       cookie({ domain: '.bilibili.com', name: 'SESSDATA', value: 'plain-fallback' }),
     ])

@@ -273,7 +273,10 @@ export class YtDlpRunner {
         if (provider) {
           let plugin: PrivatePotPlugin | undefined
           try {
-            plugin = await prepareScriptOnlyPotPlugin(provider.pluginDir)
+            plugin = await prepareScriptOnlyPotPlugin(provider.pluginDir, {
+              userDataDir: this.options.toolContext?.userDataDir,
+              requireVerifiedArchive: this.options.toolContext?.packaged,
+            })
             context.emit({ stage: 'provider', status: 'prepared', client: 'default', providerConfigured: true, providerOutcome: 'unconfirmed' })
             const providerArgs = [
               '--no-plugin-dirs', '--plugin-dirs', plugin.pluginDir,
@@ -335,7 +338,10 @@ export class YtDlpRunner {
     try {
       if (provider) {
         try {
-          plugin = await prepareScriptOnlyPotPlugin(provider.pluginDir)
+          plugin = await prepareScriptOnlyPotPlugin(provider.pluginDir, {
+            userDataDir: this.options.toolContext?.userDataDir,
+            requireVerifiedArchive: this.options.toolContext?.packaged,
+          })
           context.emit({ stage: 'provider', status: 'prepared', client: 'web_safari', providerConfigured: true, providerOutcome: 'unconfirmed' })
         } catch { context.emit({ stage: 'provider', status: 'failed', client: 'web_safari', code: 'provider-prepare-failed', providerConfigured: true, providerOutcome: 'warning' }) }
       }

@@ -1,9 +1,10 @@
-import { openSync, fstatSync, readSync, closeSync } from 'node:fs'
-import { mkdir, open, rename } from 'node:fs/promises'
+import { existsSync, openSync, fstatSync, readSync, closeSync } from 'node:fs'
+import { mkdir, open, rename, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { DomesticRouting, NetworkPolicy, ProxySummary } from '../server/networkPolicy'
 import { applySourceRuleChanges, DEFAULT_MEDIA_NETWORK, validMediaNetwork, type MediaNetworkOptions, type MediaSourceRuleChanges } from '../server/mediaNetworkOptions'
+import { assertRegularPath, containedPath } from './privateStorage'
 export interface NetworkPreferenceState { domesticRouting: DomesticRouting; systemProxy: ProxySummary; media?: MediaNetworkOptions }
 export interface NetworkPreferencePatch {
   domesticRouting?: DomesticRouting
@@ -26,7 +27,9 @@ export class NetworkPreferences implements NetworkPreferencesService {
   constructor(private readonly directory: string) {
     let fd: number | undefined
     try {
-      fd = openSync(join(directory, 'network-preferences.json'), 'r')
+      const target = containedPath(directory, join(directory, 'network-preferences.json'))
+      assertRegularPath(target, false)
+      fd = openSync(target, 'r')
       const metadata = fstatSync(fd)
       if (!metadata.isFile() || metadata.size > 2 * 1_048_576) return
       const buffer = Buffer.alloc(2 * 1_048_576 + 1)
@@ -74,10 +77,20 @@ export class NetworkPreferences implements NetworkPreferencesService {
     const work = this.writes.then(async () => {
       const { mode, media: nextMedia } = next()
       await mkdir(this.directory, { recursive: true })
-      const temporary = join(this.directory, `.network-preferences-${randomUUID()}.tmp`)
-      const handle = await open(temporary, 'wx', 0o600)
-      try { await handle.writeFile(JSON.stringify({ version: 2, domesticRouting: mode, media: nextMedia }) + '\n'); await handle.sync() } finally { await handle.close() }
-      await rename(temporary, join(this.directory, 'network-preferences.json'))
+      assertRegularPath(this.directory, true)
+      const target = containedPath(this.directory, join(this.directory, 'network-preferences.json'))
+      if (existsSync(target)) assertRegularPath(target, false)
+      const temporary = containedPath(this.directory, join(this.directory, `.network-preferences-${randomUUID()}.tmp`))
+      try {
+        const handle = await open(temporary, 'wx', 0o600)
+        try {
+          assertRegularPath(temporary, false)
+          await handle.writeFile(JSON.stringify({ version: 2, domesticRouting: mode, media: nextMedia }) + '\n')
+          await handle.sync()
+        } finally { await handle.close() }
+        assertRegularPath(temporary, false)
+        await rename(temporary, target)
+      } finally { await rm(temporary, { force: true }).catch(() => {}) }
       this.mode = mode
       this.media = structuredClone(nextMedia)
       this.policy?.invalidate()

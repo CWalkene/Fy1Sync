@@ -4,7 +4,7 @@ import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
 import type { BrowserImportCloseResult } from './browserImportContracts'
 import type { DiscoveredBrowserProfile } from './browserProfiles'
 import { BrowserImportError, importAbort } from './browserImportError'
-import { powershellEnvironment } from './privateStorage'
+import { powershellEnvironment, terminateChildProcessTree } from './privateStorage'
 
 export interface BrowserProcessTarget {
   imageName: 'msedge.exe' | 'chrome.exe' | 'brave.exe' | 'vivaldi.exe' | 'opera.exe' | 'firefox.exe'
@@ -447,7 +447,11 @@ export function browserCloser(options: BrowserCloserOptions = {}): BrowserCloseF
         settled = true
         clearTimeout(timer)
         signal.removeEventListener('abort', onAbort)
-        if (error) { child.kill(); reject(error) }
+        if (error) {
+          if (options.spawn) child.kill()
+          else terminateChildProcessTree(child, platform)
+          reject(error)
+        }
         else resolve(value!)
       }
       const onAbort = () => finish(new BrowserImportError('browser-import-cancelled'))

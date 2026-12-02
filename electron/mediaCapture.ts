@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { containedPath, privateDirectory } from './privateStorage'
+import { containedPath, privateDirectory, terminateChildProcessTree } from './privateStorage'
+
+const UUID_DIR = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 export interface CaptureSettings { version: 1; enabled: boolean }
 export interface GifOptions { fps: number; seconds: number; width: number }
@@ -39,6 +41,28 @@ export class MediaCapture {
         || (raw as CaptureSettings).version !== 1 || typeof (raw as CaptureSettings).enabled !== 'boolean') throw new CaptureError('capture-failed')
       this.settings = { ...(raw as CaptureSettings) }
     }
+    void this.cleanupOrphanJobs()
+  }
+  /** Asynchronously sweep stale capture job directories left by previous crashes. */
+  async cleanupOrphanJobs(): Promise<number> {
+    let removed = 0
+    try {
+      const jobsRoot = path.resolve(this.options.root, 'capture-jobs')
+      const rootInfo = await fs.lstat(jobsRoot)
+      if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) return 0
+      const entries = await fs.readdir(jobsRoot)
+      for (const name of entries) {
+        if (!UUID_DIR.test(name) || this.jobs.has(name)) continue
+        const candidate = path.join(jobsRoot, name)
+        try {
+          const info = await fs.lstat(candidate)
+          if (!info.isDirectory() || info.isSymbolicLink()) continue
+          await fs.rm(candidate, { recursive: true, force: true })
+          removed++
+        } catch { /* Leave busy or inaccessible directories intact. */ }
+      }
+    } catch { /* Missing capture-jobs directory before first recording is expected. */ }
+    return removed
   }
   state(): { settings: CaptureSettings; recordings: GifRecording[] } {
     return { settings: { ...this.settings }, recordings: [...this.jobs.values()].map(job => structuredClone(job.view)) }
@@ -195,14 +219,14 @@ export function encodeGifWithFfmpeg(executable: string, input: GifEncoderInput, 
     const child = spawn(executable, ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y', '-framerate', String(input.fps),
       '-i', path.join(input.directory, 'frame-%04d.png'), '-filter_complex',
       `[0:v]scale=${input.width}:-2:flags=lanczos,split[a][b];[a]palettegen=max_colors=128[p];[b][p]paletteuse=dither=bayer`,
-      '-loop', '0', input.output], { windowsHide: true, shell: false, stdio: 'ignore' })
+      '-loop', '0', input.output], { windowsHide: true, shell: false, detached: process.platform !== 'win32', stdio: 'ignore' })
     let settled = false
     const finish = (error?: CaptureError) => {
       if (settled) return; settled = true
       clearTimeout(timer); signal.removeEventListener('abort', abort)
       if (error) reject(error); else resolve()
     }
-    const abort = () => { child.kill('SIGKILL') }
+    const abort = () => { terminateChildProcessTree(child) }
     const timer = setTimeout(abort, 60_000)
     signal.addEventListener('abort', abort, { once: true })
     child.once('error', () => finish(new CaptureError('capture-failed')))

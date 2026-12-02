@@ -14,6 +14,9 @@ export interface ToolContext {
   providerDir?: string
   managedYtdlp?: () => Promise<string | undefined>
   providerCacheHome?: string
+  userDataDir?: string
+  /** When true, ignore external tools.json and STREAM_SYNC_* binary/provider overrides. */
+  packaged?: boolean
 }
 export interface YouTubePotProvider { pluginDir: string; serverHome: string }
 export type ToolErrorCode = 'tool-missing' | 'tool-invalid-path' | 'tool-not-executable'
@@ -29,13 +32,14 @@ export class ToolError extends Error {
   toJSON(): { code: ToolErrorCode; tool: ToolName; message: string } { return { code: this.code, tool: this.tool, message: this.message } }
 }
 
-export function toolOverride(tool: ToolName, settings: ToolSettings = {}, env: NodeJS.ProcessEnv = process.env): boolean {
+export function toolOverride(tool: ToolName, settings: ToolSettings = {}, env: NodeJS.ProcessEnv = process.env, context?: Pick<ToolContext, 'packaged'>): boolean {
+  if (context?.packaged) return false
   return !!(settings[SETTING_KEYS[tool]] || env[ENV_KEYS[tool]])
 }
 
 export async function locateTool(tool: ToolName, settings: ToolSettings = {}, env: NodeJS.ProcessEnv = process.env, context: ToolContext = {}): Promise<string> {
   const platform = context.platform ?? process.platform
-  const configured = settings[SETTING_KEYS[tool]] || env[ENV_KEYS[tool]]
+  const configured = context.packaged ? undefined : (settings[SETTING_KEYS[tool]] || env[ENV_KEYS[tool]])
   if (configured) {
     const candidate = configured.trim()
     if (!path.isAbsolute(candidate) || candidate.includes('\0')) throw new ToolError('tool-invalid-path', tool)
@@ -60,7 +64,7 @@ export async function locateTool(tool: ToolName, settings: ToolSettings = {}, en
 
 /** Optional script provider directories are never discovered from PATH or started here. */
 export async function locateYouTubePotProvider(env: NodeJS.ProcessEnv = process.env, context: ToolContext = {}): Promise<YouTubePotProvider | undefined> {
-  const explicit = env.STREAM_SYNC_POT_PLUGIN_DIR || env.STREAM_SYNC_POT_SERVER_HOME
+  const explicit = context.packaged ? undefined : (env.STREAM_SYNC_POT_PLUGIN_DIR || env.STREAM_SYNC_POT_SERVER_HOME)
   const providerRoot = context.bundledDir ? path.join(context.bundledDir, 'provider') : context.providerDir
   const pluginDir = explicit ? env.STREAM_SYNC_POT_PLUGIN_DIR?.trim() : providerRoot ? path.join(providerRoot, 'plugin') : undefined
   const serverHome = explicit ? env.STREAM_SYNC_POT_SERVER_HOME?.trim() : providerRoot ? path.join(providerRoot, 'server') : undefined

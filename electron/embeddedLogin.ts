@@ -71,6 +71,8 @@ interface Attempt {
   signingDeadline: number
   /** Destination of a main-frame navigation paused until the login behind it is checked. */
   heldRedirect: string | null
+  lastIdlePollAt: number
+  lastRenderPulseAt: number
 }
 
 export interface EmbeddedLoginOptions {
@@ -168,18 +170,22 @@ export class EmbeddedLoginController implements EmbeddedLoginDriver {
         ...(request.accountLabel ? { accountLabel: request.accountLabel.slice(0, 80) } : {}) },
       removeListeners: [], initListeners: [], timeout: null, pageTimeout: null, poll: null, renderPulse: null, rendering: false, cookieTimer: null, checking: false, closing: false,
       cookieRevision: 0, loadRevision: 0, nextCheck: 0, anonymousFingerprint:null, anonymousCookieRevision:-1, initialized: false, preparing: null, signingDeadline: 0, heldRedirect: null,
+      lastIdlePollAt: 0, lastRenderPulseAt: 0,
     }
     this.active = attempt
     const cancel = () => { void this.finish(attempt, new LoginError('login-cancelled')) }
+    const onNavigateInPage = (_event: unknown, url: string, isMainFrame = true) => {
+      if (isMainFrame && !isAppDocument(url)) cancel()
+    }
     request.signal.addEventListener('abort', cancel, { once: true })
     attempt.removeListeners.push(() => request.signal.removeEventListener('abort', cancel))
     owner.webContents.once('destroyed', cancel)
     owner.webContents.on('will-navigate', cancel)
-    owner.webContents.on('did-navigate-in-page', cancel)
+    owner.webContents.on('did-navigate-in-page', onNavigateInPage)
     attempt.removeListeners.push(() => {
       owner.webContents.removeListener('destroyed', cancel)
       owner.webContents.removeListener('will-navigate', cancel)
-      owner.webContents.removeListener('did-navigate-in-page', cancel)
+      owner.webContents.removeListener('did-navigate-in-page', onNavigateInPage)
     })
     attempt.timeout = setTimeout(() => { void this.finish(attempt, new LoginError('login-cancelled')) }, this.options.timeoutMs ?? 30 * 60_000)
     this.emit()
@@ -410,13 +416,27 @@ export class EmbeddedLoginController implements EmbeddedLoginDriver {
           attempt.renderPulse = setInterval(() => { void this.renderHiddenPage(attempt) }, 200)
         }
       }
-      attempt.poll = setInterval(() => { void this.inspect(attempt); void this.check(attempt) }, this.options.pollMs ?? 400)
+      attempt.poll = setInterval(() => {
+        if (this.options.pollMs === undefined && this.isIdleFormWaiting(attempt)) {
+          const now = Date.now()
+          if (now - attempt.lastIdlePollAt < 1_000) return
+          attempt.lastIdlePollAt = now
+        }
+        void this.inspect(attempt)
+        void this.check(attempt)
+      }, this.options.pollMs ?? 400)
       attempt.initialized = true
       await this.load(attempt)
-    } catch (error) {
+    } finally {
       if (!attempt.initialized) await this.cleanupPartialInit(attempt)
-      throw error
     }
+  }
+
+  private isIdleFormWaiting(attempt: Attempt): boolean {
+    if (!attempt.card || attempt.showingOfficial || attempt.explicitOfficial || attempt.actionBusy
+      || attempt.pendingAction || attempt.signingDeadline || attempt.heldRedirect) return false
+    if (attempt.state.phase !== 'ready' || attempt.cardValue.stage !== 'form') return false
+    return attempt.cardValue.qr.status === 'ready' || attempt.cardValue.qr.status === 'paused' || attempt.cardValue.qr.status === 'unavailable'
   }
 
   /** Chromium can stop painting a hidden native view even with timer throttling disabled. */
@@ -424,12 +444,20 @@ export class EmbeddedLoginController implements EmbeddedLoginDriver {
     if (!this.current(attempt) || !attempt.view || !attempt.card || attempt.rendering || attempt.showingOfficial
       || !attempt.viewport?.visible || !attempt.owner.isVisible() || attempt.owner.isMinimized()
       || !['ready', 'verifying'].includes(attempt.state.phase)) return
+    if (this.isIdleFormWaiting(attempt)) {
+      const now = Date.now()
+      if (now - attempt.lastRenderPulseAt < 1_000) return
+      attempt.lastRenderPulseAt = now
+    }
     attempt.rendering = true
     try {
       // A tiny temporary capture activates rendering without showing/focusing the official page.
       // Discard the image immediately; never encode, forward or store page pixels.
       await attempt.view.webContents.capturePage({ x: 0, y: 0, width: 1, height: 1 }, { stayHidden: false, stayAwake: false })
-    } catch { /* A new document can briefly have no capturable surface; the next pulse retries. */ }
+    } catch {
+      attempt.lastRenderPulseAt = 0
+      /* A new document can briefly have no capturable surface; the next pulse retries. */
+    }
     finally { attempt.rendering = false }
   }
 
@@ -1061,7 +1089,8 @@ export class EmbeddedLoginController implements EmbeddedLoginDriver {
     // Closing views first lets pending navigation settle. Clear the partition only after
     // initialization (including native cookie writes) has stopped touching it.
     const cleanup = (async () => {
-      await Promise.allSettled([attempt.preparing, this.cleanupPartialInit(attempt)])
+      await attempt.preparing?.catch(() => {})
+      await this.cleanupPartialInit(attempt)
       if (attempt.session) {
         await attempt.session.closeAllConnections().catch(() => {})
         await Promise.allSettled([attempt.session.clearStorageData(), attempt.session.clearCache()])

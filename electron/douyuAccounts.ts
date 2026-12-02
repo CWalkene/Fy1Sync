@@ -4,7 +4,7 @@ import { LoginManager, LoginError, type PlatformLoginStatus } from './login'
 import { privateDirectory } from './privateStorage'
 import { PrivateJsonStore } from './privateJsonStore'
 import type { DouyuAccountsSnapshot } from '../server/douyu/types'
-import type { BrowserCookie, BrowserAccountIdentity } from './cookies'
+import type { BrowserCookie, BrowserAccountIdentity, CookieProtection } from './cookies'
 import type { DouyuImportTarget } from './browserImportContracts'
 
 type AccountRecord = { id: string; createdAt: number }
@@ -70,6 +70,8 @@ const emptyLogin = (): PlatformLoginStatus => ({ loggedIn: false, cookieCount: 0
 export interface DouyuAccountManagerOptions {
   defaultLogin: AccountLogin
   createLogin?: (accountRoot: string) => AccountLogin
+  protection?: CookieProtection
+  requireEncryption?: boolean
   store?: { load(): unknown; save(value: AccountStorage): void }
   now?: () => number
   id?: () => string
@@ -169,7 +171,16 @@ export class DouyuAccountManager {
     if (!manager) {
       try {
         const accountRoot = privateDirectory(this.root, path.join(this.root, 'douyu', 'account-data', id))
-        manager = this.options.createLogin?.(accountRoot) ?? new LoginManager(accountRoot)
+        if (this.options.createLogin) {
+          manager = this.options.createLogin(accountRoot)
+        } else if (this.options.protection || this.options.requireEncryption === false) {
+          manager = new LoginManager(accountRoot, {
+            protection: this.options.protection,
+            requireEncryption: this.options.requireEncryption ?? true,
+          })
+        } else {
+          throw new DouyuAccountError('storage-failed')
+        }
         this.managers.set(id, manager)
       } catch { throw new DouyuAccountError('storage-failed') }
     }
@@ -177,7 +188,8 @@ export class DouyuAccountManager {
   }
 
   async snapshot(): Promise<DouyuAccountsSnapshot> {
-    while (true) {
+    const maxAttempts = 5
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
       this.check()
       const revision = this.snapshotRevision
       const current = this.registry
@@ -190,14 +202,15 @@ export class DouyuAccountManager {
           }
         }))
         this.check()
-        if (revision !== this.snapshotRevision) continue
+        if (revision !== this.snapshotRevision && attempt + 1 < maxAttempts) continue
         return { revision, activeAccountId: current.activeAccountId, accounts }
       } catch (error) {
         this.check()
-        if (revision !== this.snapshotRevision) continue
+        if (revision !== this.snapshotRevision && attempt + 1 < maxAttempts) continue
         throw error
       }
     }
+    throw new DouyuAccountError('account-busy')
   }
 
   private labelFor(id: string): string {

@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { spawn } from 'node:child_process'
 
 const pathFailure = () => new Error('账号数据路径无效')
 
@@ -131,6 +132,37 @@ export interface LegacyCookieDirMigrationResult {
 
 export function powershellEnvironment(environment: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   return Object.fromEntries(Object.entries(environment).filter(([name]) => name.toLowerCase() !== 'psmodulepath'))
+}
+
+export function windowsTaskkillExecutable(environment: NodeJS.ProcessEnv = process.env): string {
+  return path.join(environment.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe')
+}
+
+/** Best-effort termination of a child process and its descendants on cancel/timeout. */
+export function terminateChildProcessTree(
+  child: { pid?: number; exitCode?: number | null; signalCode?: NodeJS.Signals | null; kill(signal?: NodeJS.Signals): unknown },
+  platform: NodeJS.Platform = process.platform,
+): void {
+  if (child.exitCode !== null && child.exitCode !== undefined) return
+  if (child.signalCode !== null && child.signalCode !== undefined) return
+  const pid = child.pid
+  if (platform === 'win32' && typeof pid === 'number' && Number.isInteger(pid) && pid > 0) {
+    try {
+      const killer = spawn(windowsTaskkillExecutable(), ['/F', '/T', '/PID', String(pid)], {
+        shell: false,
+        windowsHide: true,
+        stdio: 'ignore',
+      })
+      const timer = setTimeout(() => { try { killer.kill() } catch { /* Ignore killer timeout errors. */ } }, 2_000)
+      timer.unref?.()
+      const done = () => clearTimeout(timer)
+      killer.once('error', done)
+      killer.once('close', done)
+    } catch { /* Fall back to direct child.kill below. */ }
+  } else if (platform !== 'win32' && typeof pid === 'number' && Number.isInteger(pid) && pid > 0) {
+    try { process.kill(-pid, 'SIGKILL') } catch { /* Fall back to direct child.kill below. */ }
+  }
+  try { child.kill('SIGKILL') } catch { /* Process already exited. */ }
 }
 
 export function assertRegularPath(target: string, directory: boolean): void {

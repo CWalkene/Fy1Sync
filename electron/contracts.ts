@@ -80,7 +80,6 @@ export interface StreamSyncerBridge {
   subscribeDouyuTasks?(listener: (state: DouyuTasksSnapshot) => void): () => void
   subscribeFeatures?(listener: (event: FeatureEvent) => void): () => void
   subscribeEmbeddedLogin?(listener: (state: EmbeddedLoginState | null) => void): () => void
-  subscribeEmbeddedLogin?(listener: (state: EmbeddedLoginState | null) => void): () => void
 }
 
 declare global {

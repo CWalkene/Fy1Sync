@@ -17,16 +17,22 @@ const TOKEN = /^[a-zA-Z0-9_-]{1,128}$/
 const FILE = /^(?:index\.m3u8|segment_\d+_\d{9}\.(?:ts|m4s)|init_\d+\.mp4)$/
 const MAX_CACHED_SEGMENT_BYTES = 16 * 1_048_576
 const MAX_ROLE_SEGMENT_CACHE_BYTES = 32 * 1_048_576
+const MAX_TOTAL_SEGMENT_CACHE_BYTES = 96 * 1_048_576
 const utf8Encoder = new TextEncoder()
 
 /** A capability route for published files in the current session only. */
 export class BufferRoute {
   private readonly roles = new Map<BufferRole, ActiveRole>()
-  constructor(private readonly sessionId: string, private readonly sessionRoot: string) {
+  private totalSegmentBytes = 0
+  private readonly maxTotalCacheBytes: number
+  constructor(private readonly sessionId: string, private readonly sessionRoot: string, maxTotalCacheBytes = MAX_TOTAL_SEGMENT_CACHE_BYTES) {
     if (!TOKEN.test(sessionId)) throw new Error('invalid buffer session')
+    this.maxTotalCacheBytes = maxTotalCacheBytes
   }
   activate(role: BufferRole, generation: string, directory: string): string {
     if (!isStreamId(role) || !TOKEN.test(generation) || path.resolve(directory) !== path.resolve(this.sessionRoot, role)) throw new Error('invalid buffer directory')
+    const previous = this.roles.get(role)
+    if (previous) this.totalSegmentBytes = Math.max(0, this.totalSegmentBytes - previous.segmentBytes)
     this.roles.set(role, { generation, directory: path.resolve(directory), segments: new Map(), segmentBytes: 0 })
     return `app://app/buffer/${this.sessionId}/${role}/${generation}/index.m3u8`
   }
@@ -41,23 +47,42 @@ export class BufferRoute {
     if (bytes.byteLength === 0 || bytes.byteLength > MAX_CACHED_SEGMENT_BYTES) return
     const previous = active.segments.get(filename)
     if (previous) {
-      active.segmentBytes -= previous.byteLength
+      active.segmentBytes = Math.max(0, active.segmentBytes - previous.byteLength)
+      this.totalSegmentBytes = Math.max(0, this.totalSegmentBytes - previous.byteLength)
       active.segments.delete(filename)
     }
     active.segments.set(filename, bytes)
     active.segmentBytes += bytes.byteLength
+    this.totalSegmentBytes += bytes.byteLength
     while (active.segmentBytes > MAX_ROLE_SEGMENT_CACHE_BYTES && active.segments.size > 1) {
-      const oldest = active.segments.keys().next().value!
-      // Keep init segments pinned ahead of older media chunks when evicting.
-      let victim = oldest
-      if (victim.startsWith('init_')) {
-        const candidate = [...active.segments.keys()].find(name => !name.startsWith('init_'))
-        if (candidate) victim = candidate
-      }
-      const removed = active.segments.get(victim)!
-      active.segments.delete(victim)
-      active.segmentBytes = Math.max(0, active.segmentBytes - removed.byteLength)
+      this.evictOldestFromRole(active)
     }
+    while (this.totalSegmentBytes > this.maxTotalCacheBytes) {
+      // Evict across roles starting with the role holding the largest cache footprint.
+      let victimRole: ActiveRole | undefined
+      for (const candidate of this.roles.values()) {
+        if (candidate.segments.size === 0) continue
+        if (candidate === active && candidate.segments.size <= 1) continue
+        if (!victimRole || candidate.segmentBytes > victimRole.segmentBytes) victimRole = candidate
+      }
+      if (!victimRole) break
+      this.evictOldestFromRole(victimRole)
+    }
+  }
+  private evictOldestFromRole(target: ActiveRole): void {
+    const oldest = target.segments.keys().next().value
+    if (!oldest) return
+    // Keep init segments pinned ahead of older media chunks when evicting.
+    let victim = oldest
+    if (victim.startsWith('init_')) {
+      const candidate = [...target.segments.keys()].find(name => !name.startsWith('init_'))
+      if (candidate) victim = candidate
+    }
+    const removed = target.segments.get(victim)
+    if (!removed) return
+    target.segments.delete(victim)
+    target.segmentBytes = Math.max(0, target.segmentBytes - removed.byteLength)
+    this.totalSegmentBytes = Math.max(0, this.totalSegmentBytes - removed.byteLength)
   }
   evictSegment(role: BufferRole, generation: string, filename: string): void {
     const active = this.roles.get(role)
@@ -66,9 +91,19 @@ export class BufferRoute {
     if (!existing) return
     active.segments.delete(filename)
     active.segmentBytes = Math.max(0, active.segmentBytes - existing.byteLength)
+    this.totalSegmentBytes = Math.max(0, this.totalSegmentBytes - existing.byteLength)
   }
-  deactivate(role: BufferRole): void { this.roles.delete(role) }
-  clear(): void { this.roles.clear() }
+  deactivate(role: BufferRole): void {
+    const existing = this.roles.get(role)
+    if (existing) {
+      this.totalSegmentBytes = Math.max(0, this.totalSegmentBytes - existing.segmentBytes)
+      this.roles.delete(role)
+    }
+  }
+  clear(): void {
+    this.roles.clear()
+    this.totalSegmentBytes = 0
+  }
 
   private verifyBase(active: ActiveRole): Promise<{ sessionRoot: string; directory: string } | null> {
     const resolvedSession = path.resolve(this.sessionRoot)

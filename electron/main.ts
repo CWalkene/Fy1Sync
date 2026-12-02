@@ -1,7 +1,7 @@
 import { systemProxyMode } from './systemProxy'
 import { NetworkPolicy, installNetworkPolicy } from '../server/networkPolicy'
 import { NetworkPreferences } from './networkPreferences'
-import { installExternalNavigation } from './externalNavigation'
+import { createSafeOpenExternal, installExternalNavigation } from './externalNavigation'
 import { MediaGateway } from './mediaGateway'
 import './networkRuntime'
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, Notification, powerMonitor, protocol, screen, session, shell, safeStorage } from 'electron'
@@ -22,7 +22,7 @@ import { APP_URL, CONTENT_SECURITY_POLICY, allowsAppPermission, isAppOrigin } fr
 import { installIpcHandlers } from './ipc'
 import { formatWindowTitle, getWindowState, resolveWindowTitleTag, setWindowTitleTag, subscribeWindowState } from './windowControls'
 import { applicationMenu, mainWindowChrome } from './applicationMenu'
-import { ApplicationLifecycle, createStartupFailureReporter } from './applicationLifecycle'
+import { ApplicationLifecycle, createStartupFailureReporter, formatStartupFailureDialog } from './applicationLifecycle'
 import { BufferManager } from './bufferManager'
 import { pullAdaptive, AdaptivePullError } from './adaptivePuller'
 import { ChromeLoginDriver, LoginManager, type LoginPlatform } from './login'
@@ -67,7 +67,8 @@ import { BilibiliMessageFixtures, type BilibiliSendFixtureScenario } from './bil
 import { DouyuGatewayCoordinator } from '../server/douyu/gatewayCoordinator'
 import { DouyuLotteryReader } from '../server/douyu/douyuLottery'
 import { registerPlatformRoomFeatures } from './platformRoomFeatures'
-import { bilibiliEmoteResponse } from './bilibiliEmoteRoute'
+import { bilibiliEmoteResponse, clearBilibiliEmoteCache } from './bilibiliEmoteRoute'
+import { cleanupOrphanPotTempDirs } from './potPlugin'
 import { readBilibiliRoomIdentity } from '../server/platforms/bilibiliWeb'
 import { readHuyaOnTvPanel } from '../server/platforms/huyaOnTv'
 import type { DouyuGiftCatalog } from '../server/douyu/inventoryTypes'
@@ -112,8 +113,10 @@ for (const stream of [process.stdout, process.stderr]) {
   })
 }
 app.setName('Fy1Sync')
+const e2eRuntime = !app.isPackaged && process.env.STREAM_SYNC_E2E === '1'
 const windowTitleTag = resolveWindowTitleTag(process.env, app.isPackaged)
-const hiddenTestWindows = process.env.STREAM_SYNC_E2E === '1' && process.env.STREAM_SYNC_E2E_VISIBLE !== '1'
+const hiddenTestWindows = e2eRuntime && process.env.STREAM_SYNC_E2E_VISIBLE !== '1'
+const safeOpenExternal = createSafeOpenExternal(url => shell.openExternal(url))
 if (hiddenTestWindows) {
   for (const name of ['disable-background-timer-throttling', 'disable-renderer-backgrounding', 'disable-backgrounding-occluded-windows']) app.commandLine.appendSwitch(name)
 }
@@ -141,6 +144,7 @@ if (primaryInstance) {
       removedLegacyDir: migration.removedLegacyDir,
     })
   }
+  void cleanupOrphanPotTempDirs(app.getPath('userData')).catch(() => {})
 }
 const startupGuard = primaryInstance
   ? new StartupGuard(app.getPath('userData'), {
@@ -208,12 +212,15 @@ if (shouldBoot) {
 }
 let window: BrowserWindow | null = null
 let dispose: (() => Promise<void>) | undefined
+let emergencyCleanup: (() => Promise<void>) | undefined
 let confirmedInstaller: { userDataDir: string; file: string } | undefined
 let quitting = false
 let shutdownComplete = false
 let relaunchAfterQuit = false
 let fatalSessionCrash = false
 let sandboxInitCrashDetected = false
+let appBootCompleted = false
+let runtimeCrashReported = false
 const lifecycle = new ApplicationLifecycle({
   window: () => window,
   start,
@@ -223,7 +230,7 @@ const lifecycle = new ApplicationLifecycle({
   onShutdownTimeout: () => crashLogger.warn('shutdown-timeout', undefined, { timeoutMs: 5_000 }),
 })
 const reportStartupFailure = createStartupFailureReporter({
-  e2e: process.env.STREAM_SYNC_E2E === '1',
+  e2e: e2eRuntime,
   logFilePath: crashLogger.logFilePath || undefined,
   sandboxCrashDetected: () => sandboxInitCrashDetected,
   logError: error => {
@@ -288,9 +295,33 @@ if (shouldBoot) {
     crashLogger.error('unhandled-rejection', reason)
   })
   process.on('uncaughtException', error => {
-    crashLogger.error('uncaught-exception', error)
+    crashLogger.error('uncaught-exception', error, { bootCompleted: appBootCompleted })
     if (quitting) return
-    reportStartupFailure(error)
+    if (!appBootCompleted) {
+      reportStartupFailure(error)
+      return
+    }
+    if (runtimeCrashReported) return
+    runtimeCrashReported = true
+    fatalSessionCrash = true
+    const cleanup = emergencyCleanup
+    emergencyCleanup = undefined
+    void Promise.race([
+      Promise.resolve().then(() => cleanup?.()).catch(() => {}),
+      new Promise<void>(resolve => setTimeout(resolve, 2_000)),
+    ]).finally(() => {
+      if (!e2eRuntime) {
+        try {
+          const formatted = formatStartupFailureDialog(error, { logFilePath: crashLogger.logFilePath || undefined })
+          const detail = formatted.content.replace(
+            '应用无法完成初始化，请检查安装包或解压目录是否完整，以及应用数据目录是否可读写且未设置为软链接或目录联接。',
+            '应用在运行过程中遇到意外错误并即将退出。已尝试清理后台进程与临时凭证，您可以重新启动应用。',
+          )
+          dialog.showErrorBox('Fy1Sync 遇到意外错误', detail)
+        } catch { /* Exit cleanly even if native dialogs fail. */ }
+      }
+      app.exit(1)
+    })
   })
 }
 
@@ -315,7 +346,7 @@ async function start(): Promise<void> {
   let handlers: ReturnType<typeof installIpcHandlers> | undefined
   let releaseEmbeddedLoginIpc: (() => void) | undefined
   let releaseLoginCardIpc: (() => void) | undefined
-  const e2e = process.env.STREAM_SYNC_E2E === '1'
+  const e2e = e2eRuntime
   const offlineE2e = e2e && process.env.STREAM_SYNC_OFFLINE_E2E === '1'
   // Releases are published on GitHub. E2E and offline E2E runs keep the unconfigured state
   // so no scenario reaches the network, even when backend.json points elsewhere.
@@ -376,13 +407,21 @@ async function start(): Promise<void> {
     const backup = backendStore?.quarantineCorrupt() ?? null
     crashLogger.warn('backend-config-recovered', error, { backup })
   }
-  const toolSettings: ToolSettings = await readFile(join(userDataDir, 'tools.json'), 'utf8')
-    .then((text) => {
-      const value = JSON.parse(text) as ToolSettings
-      return { ffmpegPath: typeof value.ffmpegPath === 'string' ? value.ffmpegPath : undefined,
-        ffprobePath: typeof value.ffprobePath === 'string' ? value.ffprobePath : undefined,
-        ytdlpPath: typeof value.ytdlpPath === 'string' ? value.ytdlpPath : undefined }
-    }).catch(() => ({}))
+  let toolSettings: ToolSettings = {}
+  if (!app.isPackaged) {
+    try {
+      const toolStore = new PrivateJsonStore<ToolSettings>(userDataDir, 'tools.json')
+      const value = toolStore.load()
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        const record = value as Record<string, unknown>
+        toolSettings = {
+          ffmpegPath: typeof record.ffmpegPath === 'string' ? record.ffmpegPath : undefined,
+          ffprobePath: typeof record.ffprobePath === 'string' ? record.ffprobePath : undefined,
+          ytdlpPath: typeof record.ytdlpPath === 'string' ? record.ytdlpPath : undefined,
+        }
+      }
+    } catch { /* Missing or invalid tools.json falls back to default tool resolution. */ }
+  }
   const savedRoomFixtures = new Map<string, SavedRoomMetadata | null>()
   let douyuToolsFixture = false
   const douyuSentFixture: DouyuMessageInput[] = []
@@ -427,6 +466,7 @@ async function start(): Promise<void> {
   const createLogin = (directory: string) => new LoginManager(directory, {
     driver: browserLogin,
     protection: safeStorage,
+    requireEncryption: true,
     // The offline suite has no platform to ask.
     ...(offlineE2e ? {} : { identify: identityVerifier }),
     ...(douyinSigning && resolve(directory)===resolve(userDataDir) ? {douyinSigning} : {}),
@@ -487,7 +527,7 @@ async function start(): Promise<void> {
   let douyuAccountsStore: PrivateJsonStore<DouyuAccountStorage> | undefined
   try {
     douyuAccountsStore = new PrivateJsonStore<DouyuAccountStorage>(userDataDir, 'douyu/accounts.json')
-    douyuAccounts = new DouyuAccountManager(userDataDir, { defaultLogin: logins, createLogin, store: douyuAccountsStore })
+    douyuAccounts = new DouyuAccountManager(userDataDir, { defaultLogin: logins, createLogin, protection: safeStorage, requireEncryption: true, store: douyuAccountsStore })
   } catch (error) {
     const backup = douyuAccountsStore?.quarantineCorrupt() ?? null
     crashLogger.warn('douyu-accounts-config-recovered', error, { backup })
@@ -495,6 +535,8 @@ async function start(): Promise<void> {
       douyuAccounts = new DouyuAccountManager(userDataDir, {
         defaultLogin: logins,
         createLogin,
+        protection: safeStorage,
+        requireEncryption: true,
         store: {
           load: () => undefined,
           save: value => {
@@ -647,6 +689,8 @@ async function start(): Promise<void> {
       : { providerDir: resolve(__dirname, '../../.packaging/tools/provider') }),
     managedYtdlp: () => managedYtdlp.activePath(),
     providerCacheHome,
+    userDataDir,
+    packaged: app.isPackaged,
   }
   const tools = new DesktopTools(toolSettings, toolContext, managedYtdlp, process.env, !app.isPackaged)
   const diagnostics = new AcquisitionDiagnostics({
@@ -854,7 +898,7 @@ async function start(): Promise<void> {
         defaultPath: `Fy1Sync-${Date.now()}.${kind}`, filters: [{ name: kind.toUpperCase(), extensions: [kind] }] })
       return result.canceled || !result.filePath ? null : result.filePath
     },
-    openExternal: url => shell.openExternal(url),
+    openExternal: url => safeOpenExternal(url),
     notifyLive: event => {
       desktopNotifications.show({ title: '斗鱼开播提醒', body: `关注的直播间 ${event.room} 已开播` })
     },
@@ -881,7 +925,7 @@ async function start(): Promise<void> {
       contents.setAudioMuted(true)
       const unregister = handlers?.registerWindow(contents)
       const pipDocument = (url: string) => isAppOrigin(url) && ['/pip', '/pip/'].includes(new URL(url).pathname)
-      installExternalNavigation(contents, url => shell.openExternal(url), pipDocument)
+      installExternalNavigation(contents, url => safeOpenExternal(url), pipDocument)
       contents.on('will-attach-webview', event => event.preventDefault())
       contents.on('render-process-gone', (_event, details) => backend?.pip.handleCrash(contents.id, details))
       created.on('focus', () => refreshRuntime())
@@ -994,7 +1038,7 @@ async function start(): Promise<void> {
   if (backend) platformRooms = registerPlatformRoomFeatures({
     api: backend.api, relay, proxy, source: role => acquisition.describe(role), enabled: !offlineE2e,
     network: platform => network.context(platform),
-    openExternal: async url => { if (!offlineE2e) await shell.openExternal(url) },
+    openExternal: async url => { if (!offlineE2e) await safeOpenExternal(url) },
     bilibiliCookieHeader,
     bilibiliAccount: async () => {
       const generation = bilibiliLoginGeneration
@@ -1069,6 +1113,7 @@ async function start(): Promise<void> {
   const mainWindow = window
   if (hiddenTestWindows) { contents.setFrameRate(60); contents.startPainting() }
   let bootCompleted = false
+  appBootCompleted = false
   let bootRecovered = false
   let retriedBundledLoad = false
   let healthyBootTimer: ReturnType<typeof setTimeout> | undefined
@@ -1310,7 +1355,7 @@ async function start(): Promise<void> {
       url: pathToFileURL(join(clientDir, 'test-sources/commentary-hls/index.m3u8')).href, realtime: true,
     })),
   } })
-  installExternalNavigation(contents, url => shell.openExternal(url))
+  installExternalNavigation(contents, url => safeOpenExternal(url))
   contents.on('will-attach-webview', (event) => event.preventDefault())
   contents.on('render-process-gone', (_event, details) => {
     console.error(`Renderer exited: ${details.reason}, exitCode ${details.exitCode}`)
@@ -1353,55 +1398,89 @@ async function start(): Promise<void> {
   if (process.env.STREAM_SYNC_DEV === '1') {
     watchFile(index, { interval: 500 }, () => { if (!contents.isDestroyed()) contents.reload() })
   }
+  emergencyCleanup = async () => {
+    await Promise.allSettled([
+      buffer.dispose(),
+      ytdlp.dispose(),
+      logins.dispose(),
+      douyuAccounts?.dispose(),
+      embeddedLogin.dispose(),
+    ])
+  }
   let cleanup: Promise<void> | undefined
   dispose = () => cleanup ??= (async () => {
+    const safeDispose = (step: string, action: () => unknown) => {
+      try { action() } catch (error) { crashLogger.warn('dispose-step-failed', error, { step }) }
+    }
+    const safeDisposeAsync = async (step: string, action: () => Promise<unknown> | undefined) => {
+      try { await action() } catch (error) { crashLogger.warn('dispose-step-failed', error, { step }) }
+    }
+    emergencyCleanup = undefined
     if (frontendBootTimer) clearTimeout(frontendBootTimer)
     if (healthyBootTimer) clearTimeout(healthyBootTimer)
     if (lifecycleTimer) clearTimeout(lifecycleTimer)
-    releaseOnlineUpdate()
-    peerSync.dispose()
-    onlineUpdates.dispose()
-    frontendUpdates.dispose()
-    releaseWindowState()
-    mainWindow.removeListener('focus', refreshRuntime)
-    mainWindow.removeListener('blur', refreshRuntime)
-    mainWindow.removeListener('minimize', refreshRuntime)
-    mainWindow.removeListener('restore', refreshRuntime)
-    mainWindow.removeListener('show', refreshRuntime)
-    mainWindow.removeListener('hide', refreshRuntime)
-    powerMonitor.removeListener('lock-screen', lock)
-    powerMonitor.removeListener('unlock-screen', unlock)
-    powerMonitor.removeListener('suspend', suspend)
-    powerMonitor.removeListener('resume', resume)
-    releaseAccountEvents?.()
-    releasePlatformSources()
-    platformRooms?.dispose()
-    releasePipPresentation?.()
-    desktopNotifications.dispose()
-    await backend?.dispose()
-    if (!backend) features.dispose()
-    danmakuFeatures?.dispose()
-    douyuRenewal?.dispose()
-    douyuTasks?.dispose()
-    douyuMessageSender?.dispose()
-    douyinMessages.dispose()
-    bilibiliMessages.dispose()
-    douyuGatewayCoordinator.dispose()
-    unwatchFile(index)
-    releaseEmbeddedLoginIpc?.()
-    releaseBrowserImportIpc()
-    browserImports.dispose()
-    releaseLoginCardIpc?.()
-    await embeddedLogin.dispose()
-    handlers?.dispose()
-    service.dispose()
-    acquisition.dispose()
-    await Promise.all([media.dispose(), gateway.dispose(), ytdlp.dispose(), buffer.dispose(), logins.dispose(), douyuAccounts?.dispose()])
-    media.clear()
-    protocol.unhandle('app')
+    // Stop child-process owners first in parallel so FFmpeg/yt-dlp/browser workers release files promptly.
+    const processCleanup = Promise.allSettled([
+      safeDisposeAsync('buffer.dispose', () => buffer.dispose()),
+      safeDisposeAsync('ytdlp.dispose', () => ytdlp.dispose()),
+      safeDisposeAsync('logins.dispose', () => logins.dispose()),
+      safeDisposeAsync('douyuAccounts.dispose', () => douyuAccounts?.dispose()),
+    ])
+    safeDispose('releaseOnlineUpdate', () => releaseOnlineUpdate())
+    safeDispose('peerSync.dispose', () => peerSync.dispose())
+    safeDispose('onlineUpdates.dispose', () => onlineUpdates.dispose())
+    safeDispose('frontendUpdates.dispose', () => frontendUpdates.dispose())
+    safeDispose('releaseWindowState', () => releaseWindowState())
+    if (!mainWindow.isDestroyed()) {
+      safeDispose('mainWindow.removeListeners', () => {
+        mainWindow.removeListener('focus', refreshRuntime)
+        mainWindow.removeListener('blur', refreshRuntime)
+        mainWindow.removeListener('minimize', refreshRuntime)
+        mainWindow.removeListener('restore', refreshRuntime)
+        mainWindow.removeListener('show', refreshRuntime)
+        mainWindow.removeListener('hide', refreshRuntime)
+      })
+    }
+    safeDispose('powerMonitor.removeListeners', () => {
+      powerMonitor.removeListener('lock-screen', lock)
+      powerMonitor.removeListener('unlock-screen', unlock)
+      powerMonitor.removeListener('suspend', suspend)
+      powerMonitor.removeListener('resume', resume)
+    })
+    safeDispose('releaseAccountEvents', () => releaseAccountEvents?.())
+    safeDispose('releasePlatformSources', () => releasePlatformSources())
+    safeDispose('platformRooms.dispose', () => platformRooms?.dispose())
+    safeDispose('releasePipPresentation', () => releasePipPresentation?.())
+    safeDispose('desktopNotifications.dispose', () => desktopNotifications.dispose())
+    await safeDisposeAsync('backend.dispose', () => backend?.dispose())
+    if (!backend) safeDispose('features.dispose', () => features.dispose())
+    safeDispose('danmakuFeatures.dispose', () => danmakuFeatures?.dispose())
+    safeDispose('douyuRenewal.dispose', () => douyuRenewal?.dispose())
+    safeDispose('douyuTasks.dispose', () => douyuTasks?.dispose())
+    safeDispose('douyuMessageSender.dispose', () => douyuMessageSender?.dispose())
+    safeDispose('douyinMessages.dispose', () => douyinMessages.dispose())
+    safeDispose('bilibiliMessages.dispose', () => bilibiliMessages.dispose())
+    safeDispose('douyuGatewayCoordinator.dispose', () => douyuGatewayCoordinator.dispose())
+    safeDispose('unwatchFile', () => unwatchFile(index))
+    safeDispose('releaseEmbeddedLoginIpc', () => releaseEmbeddedLoginIpc?.())
+    safeDispose('releaseBrowserImportIpc', () => releaseBrowserImportIpc())
+    safeDispose('browserImports.dispose', () => browserImports.dispose())
+    safeDispose('releaseLoginCardIpc', () => releaseLoginCardIpc?.())
+    await safeDisposeAsync('embeddedLogin.dispose', () => embeddedLogin.dispose())
+    safeDispose('handlers.dispose', () => handlers?.dispose())
+    safeDispose('service.dispose', () => service.dispose())
+    safeDispose('acquisition.dispose', () => acquisition.dispose())
+    await Promise.allSettled([
+      processCleanup,
+      safeDisposeAsync('media.dispose', () => media.dispose()),
+      safeDisposeAsync('gateway.dispose', () => gateway.dispose()),
+    ])
+    safeDispose('media.clear', () => media.clear())
+    safeDispose('clearBilibiliEmoteCache', () => clearBilibiliEmoteCache())
+    safeDispose('protocol.unhandle', () => protocol.unhandle('app'))
     delete (globalThis as { __streamSyncerTest?: unknown }).__streamSyncerTest
     globalThis.fetch = nativeFetch
-    if (offlineE2e) session.defaultSession.webRequest.onBeforeRequest(null)
+    if (offlineE2e) safeDispose('session.onBeforeRequest', () => session.defaultSession.webRequest.onBeforeRequest(null))
     dispose = undefined
   })()
   window.on('closed', () => {
@@ -1418,6 +1497,7 @@ async function start(): Promise<void> {
   }
   if (fatalSessionCrash) return
   bootCompleted = true
+  appBootCompleted = true
   healthyBootTimer = setTimeout(() => {
     healthyBootTimer = undefined
     startupGuard?.markHealthy()
@@ -1448,8 +1528,18 @@ if (shouldBoot) {
     void (async () => {
       await lifecycle.quit()
       if (!fatalSessionCrash) startupGuard?.markCleanExit()
-      if (installer) await launchApplicationInstaller(installer.userDataDir, installer.file)
-      else if (relaunchAfterQuit) app.relaunch()
+      if (installer) {
+        if (lifecycle.shutdownTimedOut) {
+          crashLogger.warn('installer-aborted-after-shutdown-timeout')
+          if (!e2eRuntime) {
+            dialog.showErrorBox('完整应用更新已中止', '应用退出清理超时，可能仍有后台进程占用程序文件。为避免覆盖安装异常，已取消自动启动安装向导，请稍后重新尝试更新。')
+          }
+        } else {
+          await launchApplicationInstaller(installer.userDataDir, installer.file)
+        }
+      } else if (relaunchAfterQuit) {
+        app.relaunch()
+      }
     })().catch((error) => {
       crashLogger.error('before-quit-error', error)
       if (installer) {

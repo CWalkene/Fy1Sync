@@ -1,7 +1,7 @@
 import { spawn, type SpawnOptions } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { watch, type FSWatcher } from 'node:fs'
-import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Writable } from 'node:stream'
@@ -67,6 +67,7 @@ export interface BufferManagerOptions {
   backoffMs?: number[]
   maxReconnects?: number
   deleteGraceMs?: number
+  maxDiskBytes?: number
   adaptiveFailures?: number
   pullAdaptive?: typeof pullAdaptive
   adaptiveTransport?: typeof adaptiveTransport
@@ -81,7 +82,8 @@ export interface BufferRoleSnapshot {
   nextSequence: number
   removedDiscontinuities: number
 }
-interface Segment extends HlsSegment { sequence: number; commercialBreak?: boolean }
+interface Segment extends HlsSegment { sequence: number; commercialBreak?: boolean; bytes?: number }
+interface DiscardedEntry { uri: string; deleteAfter: number; retries?: number }
 interface Run {
   id: number; child?: BufferChild; exited: boolean; finishing: boolean; lastSequence: number
   poll?: unknown; watcher?: FSWatcher; watchDebounce?: ReturnType<typeof setTimeout>; refresh?: Promise<void>; finishTask?: Promise<void>; lastProgress: number; firstProgress?: number
@@ -93,7 +95,8 @@ interface Run {
 interface RoleSession {
   role: Role; generation: string; directory: string; resolve: (hlsOnly?: boolean) => Promise<BufferInput>; cancelled: boolean
   run?: Run; nextRun: number; nextSequence: number; removedDiscontinuities: number; segments: Segment[]
-  discarded: { uri: string; deleteAfter: number }[]; attempts: number; retry?: unknown
+  totalBytes: number
+  discarded: DiscardedEntry[]; attempts: number; retry?: unknown
   adaptiveHeight?: number; adaptiveAttempts: number; hlsOnly: boolean; notice?: BufferNotice
   media?: Readonly<MediaNetworkOptions>
 }
@@ -101,10 +104,15 @@ const defaultClock: BufferClock = { now: Date.now, setTimeout: (fn, ms) => setTi
 const ROLES: Role[] = ['official', 'commentary']
 const SEGMENT = /^segment_\d+_\d{9}\.(?:ts|m4s)$/
 const INIT = /^init_\d+\.mp4$/
+const UUID_DIR = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 // This limits ffmpeg's private manifest memory only. The published window is
 // independently selected by summed EXTINF durations, never by this count.
 const RAW_MANIFEST_SEGMENTS = 8192
 const MAX_MANIFEST_BYTES = 4 * 1024 * 1024
+const DEFAULT_MAX_DISK_BYTES = 512 * 1024 * 1024
+const HARD_DISK_MULTIPLIER = 2
+const MAX_DISCARD_DELETE_RETRIES = 5
+const RETRYABLE_DELETE_CODES = new Set(['EBUSY', 'EPERM', 'EACCES'])
 const PUBLISH_RETRY_MS = [10, 25, 50, 100] as const
 
 export class BufferManager {
@@ -126,6 +134,7 @@ export class BufferManager {
   private readonly backoff: number[]
   private readonly maxReconnects: number
   private readonly deleteGraceMs: number
+  private readonly maxDiskBytes: number
   private readonly adaptiveFailures: number
   private disposed = false
   private disposal?: Promise<void>
@@ -145,9 +154,33 @@ export class BufferManager {
     if (!Number.isSafeInteger(this.maxReconnects) || this.maxReconnects < 0) throw new Error('invalid buffer retry limit')
     this.deleteGraceMs = options.deleteGraceMs ?? 10_000
     if (!Number.isFinite(this.deleteGraceMs) || this.deleteGraceMs < 0) throw new Error('invalid buffer deletion grace')
+    this.maxDiskBytes = positive(options.maxDiskBytes ?? DEFAULT_MAX_DISK_BYTES)
     this.adaptiveFailures = options.adaptiveFailures ?? 2
     if (!Number.isSafeInteger(this.adaptiveFailures) || this.adaptiveFailures < 2) throw new Error('invalid adaptive failure limit')
     for (const role of ROLES) this.states.set(role, { role, state: 'stopped', seconds: 0 })
+    void this.cleanupOrphanSessions()
+  }
+
+  /** Asynchronously sweep stale buffer session directories from previous crashes. */
+  async cleanupOrphanSessions(): Promise<number> {
+    let removed = 0
+    try {
+      const bufferRoot = path.dirname(this.sessionRoot)
+      const rootInfo = await lstat(bufferRoot)
+      if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) return 0
+      const entries = await readdir(bufferRoot)
+      for (const name of entries) {
+        if (name === this.sessionId || !UUID_DIR.test(name)) continue
+        const candidate = path.join(bufferRoot, name)
+        try {
+          const info = await lstat(candidate)
+          if (!info.isDirectory() || info.isSymbolicLink()) continue
+          await rm(candidate, { recursive: true, force: true })
+          removed++
+        } catch { /* Leave busy or inaccessible session directories intact. */ }
+      }
+    } catch { /* Missing buffer root before first start is expected. */ }
+    return removed
   }
 
   /** Resolving and buffering continue asynchronously; events report readiness. */
@@ -158,7 +191,7 @@ export class BufferManager {
     if (previous) this.cancel(previous)
     const session: RoleSession = {
       role, generation: randomUUID(), directory: path.join(this.sessionRoot, role), resolve, cancelled: false,
-      nextRun: 0, nextSequence: 0, removedDiscontinuities: 0, segments: [], discarded: [], attempts: 0, adaptiveAttempts: 0, hlsOnly: false,
+      nextRun: 0, nextSequence: 0, removedDiscontinuities: 0, segments: [], totalBytes: 0, discarded: [], attempts: 0, adaptiveAttempts: 0, hlsOnly: false,
     }
     this.roles.set(role, session)
     this.emit(session, 'starting')
@@ -482,7 +515,8 @@ export class BufferManager {
           }
         } catch { /* Fall back to disk reads on cache read failure. */ }
       }
-      session.segments.push({ ...segment, sequence: session.nextSequence++, discontinuity: segment.discontinuity || (run.lastSequence < 0 && session.nextSequence > 1), ...(inCommercialBreak ? { commercialBreak: true } : {}) })
+      session.segments.push({ ...segment, sequence: session.nextSequence++, bytes: sealed.size, discontinuity: segment.discontinuity || (run.lastSequence < 0 && session.nextSequence > 1), ...(inCommercialBreak ? { commercialBreak: true } : {}) })
+      session.totalBytes += sealed.size
       run.lastSequence = sourceSequence
       added = true
     }
@@ -494,15 +528,20 @@ export class BufferManager {
       // successful reconnect must not create an endless rapid restart loop.
       if (now - run.firstProgress >= 30_000) { session.attempts = 0; session.adaptiveAttempts = 0 }
       let seconds = duration(session.segments)
-      while (session.segments.length > 1 && seconds - session.segments[0]!.duration >= this.retention) {
+      while (session.segments.length > 1
+        && (seconds - session.segments[0]!.duration >= this.retention || session.totalBytes > this.maxDiskBytes)) {
         const removed = session.segments.shift()!
         seconds -= removed.duration
+        session.totalBytes = Math.max(0, session.totalBytes - (removed.bytes ?? 0))
         if (removed.discontinuity) session.removedDiscontinuities++
         session.discarded.push({ uri: removed.uri, deleteAfter: now + this.deleteGraceMs })
         if (removed.init && !session.segments.some(item => item.init === removed.init)
           && !session.discarded.some(item => item.uri === removed.init)) {
           session.discarded.push({ uri: removed.init, deleteAfter: now + this.deleteGraceMs })
         }
+      }
+      if (session.totalBytes > this.maxDiskBytes * HARD_DISK_MULTIPLIER) {
+        throw new Error('buffer disk quota exceeded')
       }
       await this.publish(session)
       // Fast HTTP sources can exit before the first poll. Publish their sealed
@@ -511,10 +550,26 @@ export class BufferManager {
         this.emit(session, this.isReady(session, run) ? 'ready' : 'buffering')
       }
     }
-    const discarded = session.discarded.filter(item => item.deleteAfter <= this.clock.now())
-    session.discarded = session.discarded.filter(item => item.deleteAfter > this.clock.now())
-    for (const item of discarded) this.route.evictSegment(session.role, session.generation, item.uri)
-    await Promise.all(discarded.map(item => rm(path.join(session.directory, item.uri), { force: true })))
+    const deleteNow = this.clock.now()
+    const due: DiscardedEntry[] = []
+    const remaining: DiscardedEntry[] = []
+    for (const item of session.discarded) {
+      if (item.deleteAfter <= deleteNow) due.push(item)
+      else remaining.push(item)
+    }
+    session.discarded = remaining
+    for (const item of due) this.route.evictSegment(session.role, session.generation, item.uri)
+    await Promise.all(due.map(async item => {
+      try {
+        await rm(path.join(session.directory, item.uri), { force: true })
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code ?? ''
+        const retries = (item.retries ?? 0) + 1
+        if (RETRYABLE_DELETE_CODES.has(code) && retries <= MAX_DISCARD_DELETE_RETRIES && this.current(session)) {
+          session.discarded.push({ uri: item.uri, deleteAfter: deleteNow + Math.max(this.pollMs, 1_000), retries })
+        }
+      }
+    }))
   }
   private async publish(session: RoleSession): Promise<void> {
     if (!this.current(session)) return
@@ -562,7 +617,8 @@ export class BufferManager {
       await this.refresh(session, run)
       if (run.child && !run.exited) await this.kill(run.child)
       if (!this.current(session, run)) return
-      await rm(path.join(session.directory, `raw_${run.id}.m3u8`), { force: true })
+      await rm(path.join(session.directory, `raw_${run.id}.m3u8`), { force: true }).catch(() => {})
+      await this.cleanupRunResiduals(session, run.id)
     } catch { this.fail(session, 'buffer-write-failed'); return }
     if (!this.current(session, run)) return
     const failure = run.failure ?? classifyNetworkFailure(undefined,
@@ -584,6 +640,28 @@ export class BufferManager {
     this.emit(session, 'reconnecting', { attempt: session.attempts, retryInMs: delay, reason, failure })
     session.retry = this.clock.setTimeout(() => { session.retry = undefined; void this.launch(session) }, delay)
   }
+  private async cleanupRunResiduals(session: RoleSession, runId: number): Promise<void> {
+    try {
+      const referenced = new Set<string>()
+      for (const segment of session.segments) {
+        referenced.add(segment.uri)
+        if (segment.init) referenced.add(segment.init)
+      }
+      for (const item of session.discarded) referenced.add(item.uri)
+      const segPrefix = `segment_${runId}_`
+      const initName = `init_${runId}.mp4`
+      const rawPrefix = `raw_${runId}.m3u8`
+      const entries = await readdir(session.directory)
+      await Promise.all(entries.map(async name => {
+        if (referenced.has(name)) return
+        const isRunSegment = name.startsWith(segPrefix) || name === initName || name.startsWith(rawPrefix)
+        const isTmp = name.endsWith('.tmp') && name !== 'index.m3u8.tmp'
+        if (!isRunSegment && !isTmp) return
+        await rm(path.join(session.directory, name), { force: true }).catch(() => {})
+      }))
+    } catch { /* Best-effort residual cleanup must not fail reconnects. */ }
+  }
+
   private retryLimit(session: RoleSession): number { return session.media ? session.media.reconnectAttempts || Infinity : this.maxReconnects }
 
   private fail(session: RoleSession, reason: string): void {
@@ -746,19 +824,15 @@ function assertRole(role: Role): void { if (!isStreamId(role)) throw new Error('
 /** ffmpeg is detached on POSIX, so the process group is the whole child tree. */
 export async function killProcessTree(child: BufferChild): Promise<void> {
   if (!child.pid) { child.kill('SIGKILL'); return }
-  let closeTimer: ReturnType<typeof setTimeout>
   let hasClosed = false
-  const closed = new Promise<void>((resolve, reject) => {
-    closeTimer = setTimeout(() => reject(new Error('child termination timed out')), 10_000)
-    child.once('close', () => { hasClosed = true; clearTimeout(closeTimer); resolve() })
+  const closed = new Promise<void>(resolve => {
+    child.once('close', () => { hasClosed = true; resolve() })
   })
-  void closed.catch(() => {})
-  try {
   if (process.platform === 'win32') {
     await new Promise<void>((resolve, reject) => {
       const executable = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe')
       const killer = spawn(executable, ['/PID', String(child.pid), '/T', '/F'], { shell: false, windowsHide: true, stdio: 'ignore' })
-      const timer = setTimeout(() => { killer.kill(); child.kill('SIGKILL'); reject(new Error('process tree termination timed out')) }, 5000)
+      const timer = setTimeout(() => { killer.kill(); child.kill('SIGKILL'); reject(new Error('process tree termination timed out')) }, 2_000)
       killer.once('error', () => { clearTimeout(timer); child.kill('SIGKILL'); reject(new Error('process tree termination failed')) })
       killer.once('close', (code) => {
         clearTimeout(timer)
@@ -769,6 +843,19 @@ export async function killProcessTree(child: BufferChild): Promise<void> {
   } else {
     try { process.kill(-child.pid, 'SIGKILL') } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error }
   }
-  await closed
-  } finally { clearTimeout(closeTimer!) }
+  if (hasClosed) return
+  let closeTimer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([
+      closed,
+      new Promise<never>((_resolve, reject) => {
+        closeTimer = setTimeout(() => {
+          child.kill('SIGKILL')
+          reject(new Error('child termination timed out'))
+        }, 2_000)
+      }),
+    ])
+  } finally {
+    if (closeTimer) clearTimeout(closeTimer)
+  }
 }

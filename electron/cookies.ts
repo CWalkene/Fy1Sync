@@ -243,7 +243,16 @@ export function authenticationCookieUserId(cookies: BrowserCookie[], platform: C
 }
 
 const STORAGE_FAILURE_MESSAGE = '账号数据读写失败，未返回任何 cookie 数据'
-const storageFailure = () => new Error(STORAGE_FAILURE_MESSAGE)
+const PROTECTION_UNAVAILABLE_MESSAGE = '系统加密保护不可用，未保存或返回任何 cookie 数据'
+export type CookieStorageErrorCode = 'cookie-storage-failed' | 'cookie-protection-unavailable'
+export class CookieStorageError extends Error {
+  constructor(readonly code: CookieStorageErrorCode = 'cookie-storage-failed') {
+    super(code === 'cookie-protection-unavailable' ? PROTECTION_UNAVAILABLE_MESSAGE : STORAGE_FAILURE_MESSAGE)
+    this.name = 'CookieStorageError'
+  }
+}
+const storageFailure = () => new CookieStorageError('cookie-storage-failed')
+const protectionUnavailable = () => new CookieStorageError('cookie-protection-unavailable')
 const VALID_COOKIE_NAME_RE = /^[!#$%&'*+.^_`|~a-z0-9-]+$/i
 const ENCRYPTED_COOKIE_SCHEMA_VERSION = 1
 const ENCRYPTED_COOKIE_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/
@@ -384,6 +393,8 @@ export interface CookieProtection {
 export interface CookieStoreOptions {
   now?: () => number
   protection?: CookieProtection
+  /** Reject plaintext fallback when OS encryption is unavailable. Defaults to true when protection is provided. */
+  requireEncryption?: boolean
 }
 
 function protectionUsable(protection: CookieProtection | undefined): protection is CookieProtection {
@@ -391,7 +402,7 @@ function protectionUsable(protection: CookieProtection | undefined): protection 
   try {
     if (!protection.isEncryptionAvailable()) return false
     const backend = protection.getSelectedStorageBackend?.()
-    if (backend === 'basic_text' || (process.platform === 'linux' && backend === 'unknown')) return false
+    if (backend === 'basic_text' || (process.platform === 'linux' && (!backend || backend === 'unknown'))) return false
     return true
   } catch {
     return false
@@ -421,6 +432,7 @@ function decodeStoredCookiePayload(raw: string, protection: CookieProtection | u
 export class CookieStore {
   private readonly now: () => number
   private readonly protection?: CookieProtection
+  private readonly requireEncryption: boolean
   private readonly revisions: Record<LoginPlatform, number> = { youtube: 0, twitch: 0, douyu: 0, bilibili: 0, huya: 0, douyin: 0 }
   readonly root: string
 
@@ -428,7 +440,37 @@ export class CookieStore {
     this.root = path.resolve(userDataDirectory)
     this.now = options.now ?? (() => Date.now() / 1000)
     this.protection = options.protection
+    this.requireEncryption = options.requireEncryption ?? (options.protection !== undefined)
     migrateLegacyCookieDirectory(this.root)
+    this.cleanupOrphanTempCookies()
+  }
+
+  /** Remove orphaned yt-dlp temporary cookie directories left by an interrupted process. */
+  cleanupOrphanTempCookies(): number {
+    let removed = 0
+    try {
+      const dir = path.join(this.root, LOGIN_COOKIES_DIR)
+      if (!fs.existsSync(dir)) return 0
+      containedPath(this.root, dir)
+      assertRegularPath(dir, true)
+      for (const name of fs.readdirSync(dir)) {
+        if (!name.startsWith('yt-dlp-')) continue
+        try {
+          const entry = containedPath(this.root, path.join(dir, name))
+          assertRegularPath(entry, true)
+          const children = fs.readdirSync(entry)
+          if (!children.every(child => child === 'cookies.txt')) continue
+          for (const child of children) {
+            const file = containedPath(this.root, path.join(entry, child))
+            assertRegularPath(file, false)
+            fs.rmSync(file, { force: true, maxRetries: 2, retryDelay: 25 })
+          }
+          fs.rmdirSync(entry)
+          removed++
+        } catch { /* Leave busy or non-standard entries intact. */ }
+      }
+    } catch { /* Best-effort startup cleanup must never fail store initialization. */ }
+    return removed
   }
 
   private profileDirectory(platform: LoginPlatform, browser: LoginBrowserKind = 'chrome'): string {
@@ -533,6 +575,8 @@ export class CookieStore {
         const encrypted = this.protection.encryptString(text)
         if (!Buffer.isBuffer(encrypted) || !encrypted.length) throw storageFailure()
         payload = `${JSON.stringify({ schemaVersion: ENCRYPTED_COOKIE_SCHEMA_VERSION, ciphertext: encrypted.toString('base64') })}\n`
+      } else if (this.requireEncryption) {
+        throw protectionUnavailable()
       }
       if (Buffer.byteLength(payload, 'utf8') > MAX_COOKIE_PAYLOAD_BYTES) throw storageFailure()
       const directory = this.directory
@@ -557,7 +601,7 @@ export class CookieStore {
       assertRegularPath(target, false)
       const { cookieCount, authKeysPresent } = this.summary(platform, selected)
       return { cookieCount, authKeysPresent }
-    } catch (error) { throw error instanceof CookieReplacementBusy ? error : storageFailure() }
+    } catch (error) { throw error instanceof CookieReplacementBusy || error instanceof CookieStorageError ? error : storageFailure() }
     finally {
       if (descriptor !== undefined) { try { fs.closeSync(descriptor) } catch { /* Ignore cleanup errors. */ } }
       if (temporary !== undefined) { try { fs.rmSync(temporary, { force: true }) } catch { /* Ignore cleanup errors. */ } }

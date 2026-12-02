@@ -26,7 +26,7 @@ export class DesktopTools implements ToolsService {
   async status(): Promise<ToolsStatus> {
     const managed = await this.context.managedYtdlp?.()
     const tools = await Promise.all((['ffmpeg', 'ffprobe', 'yt-dlp'] as const).map(async name => {
-      const source = toolOverride(name, this.settings, this.env) ? 'external' : name === 'yt-dlp' && managed ? 'managed' : this.context.bundledDir ? 'bundled' : 'PATH'
+      const source = toolOverride(name, this.settings, this.env, this.context) ? 'external' : name === 'yt-dlp' && managed ? 'managed' : this.context.bundledDir ? 'bundled' : 'PATH'
       try {
         const file = await locateTool(name, this.settings, this.env, this.context)
         const metadata = await stat(file), key = `${file}:${metadata.size}:${metadata.mtimeMs}`
@@ -39,8 +39,8 @@ export class DesktopTools implements ToolsService {
       } catch { return { name, source, version: '不可用', available: false } as ToolInfo }
     }))
     const provider = await locateYouTubePotProvider(this.env, this.context)
-    const externalProvider = !!(this.env.STREAM_SYNC_POT_PLUGIN_DIR || this.env.STREAM_SYNC_POT_SERVER_HOME)
-    const externalYtdlp = toolOverride('yt-dlp', this.settings, this.env)
+    const externalProvider = !this.context.packaged && !!(this.env.STREAM_SYNC_POT_PLUGIN_DIR || this.env.STREAM_SYNC_POT_SERVER_HOME)
+    const externalYtdlp = toolOverride('yt-dlp', this.settings, this.env, this.context)
     const update = this.updater.state()
     if (externalYtdlp && update.phase === 'ready') update.message = '更新已下载，当前仍使用自定义 yt-dlp'
     return { tools, provider: { available: !!provider, source: provider ? externalProvider ? 'external' : 'bundled' : 'none', version: provider ? externalProvider ? '外部配置' : toolsLock.providerVersion : '不可用' },

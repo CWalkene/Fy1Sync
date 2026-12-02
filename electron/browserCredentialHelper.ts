@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { BrowserImportError, importAbort, type BrowserImportErrorCode } from './browserImportError'
 import type { ChromiumImportBrowser } from './browserImportContracts'
+import { terminateChildProcessTree } from './privateStorage'
 
 declare const __BROWSER_CREDENTIALS_SHA256__: string
 export interface BrowserKeyMaterial { content?: Buffer; cng?: Buffer; legacy?: Buffer }
@@ -46,7 +47,7 @@ export async function readBrowserKeys(browser: ChromiumImportBrowser, input: { a
       clearTimeout(timer)
       signal?.removeEventListener('abort', abort)
       for (const chunk of chunks) chunk.fill(0)
-      if (error) { child.kill(); reject(error) } else resolve(result!)
+      if (error) { terminateChildProcessTree(child); reject(error) } else resolve(result!)
     }
     const abort = () => finish(new BrowserImportError('browser-import-cancelled'))
     const timer = setTimeout(() => finish(new BrowserImportError('browser-import-timeout')), 125000)

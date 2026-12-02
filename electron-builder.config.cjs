@@ -10,7 +10,7 @@ const hasMacNotarization = hasMacSigningCertificate && [
 module.exports = {
   appId: 'cn.fy1ng.fy1sync',
   productName: 'Fy1Sync',
-  electronVersion: '44.9.3',
+  electronVersion: require('./package.json').devDependencies.electron,
   electronDist: 'node_modules/electron/dist',
   directories: { app: '.packaging/app', output: '.release', buildResources: 'packaging' },
   asar: true,

@@ -124,94 +124,98 @@ export async function checkMacPackage() {
   const resources = path.join(directory, 'Contents', 'Resources')
   await mkdir(path.join(root, '.runtime-cache'), { recursive: true })
   const temporary = await mkdtemp(path.join(root, '.runtime-cache', 'check-package-mac-'))
-  const asarPath = path.join(resources, 'app.asar')
-  const asar = listPackage(asarPath).map(name => name.replaceAll('\\', '/').replace(/^\//, ''))
-  const metadata = JSON.parse(extractFile(asarPath, 'package.json').toString('utf8'))
-  assert(metadata.name === 'fy1sync' && metadata.version === version, 'Unexpected macOS application metadata')
-  for (const name of asar) assert(/^(?:package\.json|electron(?:\/(?:main|preload|login-card-preload|network-runtime)\.cjs)?|electron\/icon\.png|client(?:\/assets)?|client\/index\.html|client\/assets\/[A-Za-z0-9_.-]+\.(?:js|css|wasm|woff2))$/.test(name), 'Unexpected macOS ASAR entry: ' + name)
-  assert(extractFile(asarPath, 'electron/icon.png').equals(await readFile(path.join(root, 'packaging', 'icon.png'))), 'macOS runtime icon differs from release artwork')
-  const network = statFile(asarPath, 'electron/network-runtime.cjs'), physical = await lstat(path.join(resources, 'app.asar.unpacked', 'electron', 'network-runtime.cjs'))
-  assert(network.unpacked && physical.isFile() && !physical.isSymbolicLink() && physical.size === network.size && physical.size > 0, 'Physical macOS network runtime differs from ASAR')
-  const executable = path.join(directory, 'Contents', 'MacOS', 'Fy1Sync'), info = await stat(executable)
-  assert(info.isFile() && (info.mode & 0o111) !== 0 && machoArchitectures(await readFile(executable)).includes(target.arch), 'macOS application executable CPU/permission differs')
-  const plist = JSON.parse(await macRun('/usr/bin/plutil', ['-convert', 'json', '-o', '-', path.join(directory, 'Contents', 'Info.plist')]))
-  assert(plist.CFBundleIdentifier === 'cn.fy1ng.fy1sync' && plist.CFBundleShortVersionString === version, 'macOS bundle metadata differs')
-  assert(plist.LSMinimumSystemVersion === macMinimumSystemVersion, 'macOS bundle minimum system version differs')
-  const bundleSignature = await assertMacBundleSignature(directory)
-  await assertRequiredPackageLicenses({ toolsDir: path.join(resources, 'tools'), electronLicenseDir: resources })
-  const lock = JSON.parse(await readFile(path.join(resources, 'tools', 'tools-lock.json'), 'utf8'))
-  assert(lock.target === target.target && lock.ffmpegRuntimeOrigin === 'native-local-build', 'macOS packaged tools platform/architecture differs')
-  assert(lock.minimumSystemVersion === macMinimumSystemVersion, 'macOS packaged tools minimum system version differs')
-  const sourceLock = JSON.parse(await readFile(path.join(root, 'packaging', 'ffmpeg', 'build-lock.json'), 'utf8'))
-  const binaries = new Set(['yt-dlp', ...macRuntimeFiles(sourceLock).map(name => 'ffmpeg/' + name)])
-  const inventory = JSON.parse(await readFile(path.join(resources, 'tools', 'inventory.json'), 'utf8'))
-  const tree = await fingerprintMacApp(directory), actualTools = [...tree].filter(([name, entry]) => name.startsWith('Contents/Resources/tools/') && entry.type === 'file').map(([name]) => name.slice('Contents/Resources/tools/'.length))
-  const expected = new Set(inventory.map(entry => entry.file)); expected.add('inventory.json')
-  assert(actualTools.length === expected.size && actualTools.every(name => expected.has(name)), 'macOS tool resource inventory differs')
-  const signatureChanges = []
-  for (const entry of inventory) {
-    assert(typeof entry.file === 'string' && !entry.file.includes('\\') && !entry.file.startsWith('/') && !entry.file.split('/').some(part => !part || part === '.' || part === '..'), 'Invalid tool inventory entry')
-    const file = path.join(resources, 'tools', entry.file)
-    if (binaries.has(entry.file)) {
-      const binaryInfo = await stat(file)
-      assert((binaryInfo.mode & 0o111) !== 0 || entry.file.endsWith('.dylib'), 'Packaged macOS tool is not executable')
-      const architectures = machoArchitectures(await readFile(file))
-      assert(architectures.includes(target.arch) && (entry.file === 'yt-dlp' || architectures.length === 1), 'Packaged native tool CPU differs')
-      if (entry.file.startsWith('ffmpeg/')) assertMacDeploymentTarget(await macRun('/usr/bin/otool', ['-l', file]))
-      if (await checkSignedTool(file, entry, temporary) !== 'original') signatureChanges.push(entry.file)
-    } else {
-      const actual = await fileIdentity(file)
-      assert(actual.size === entry.size && actual.sha256 === entry.sha256, 'macOS packaged tool hash differs: ' + entry.file)
-    }
-  }
-  const smoke = path.join(temporary, 'runtime-smoke')
-  await mkdir(smoke)
-  await verifyMacRuntime(path.join(resources, 'tools', 'ffmpeg'), sourceLock, target.arch, smoke)
-  const toolEnvironment = { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', HOME: smoke, TMPDIR: smoke, LC_ALL: 'C', LANG: 'C' }
-  assert((await macRun(path.join(resources, 'tools', 'yt-dlp'), ['--ignore-config', '--no-cache-dir', '--version'], { cwd: smoke, env: toolEnvironment, timeout: 60_000 })).trim() === lock.ytdlpVersion, 'Packaged macOS yt-dlp failed to start or reported a different version')
-  const artifacts = []
-  for (const extension of ['dmg', 'zip']) {
-    const name = `Fy1Sync-${version}-mac-${target.arch}.${extension}`, file = path.join(release, name)
-    const artifact = { file, ...await fileIdentity(file) }
-    if (extension === 'dmg') {
-      await macRun('/usr/bin/hdiutil', ['verify', file], { cwd: temporary })
-      const mount = path.join(temporary, 'dmg')
-      await mkdir(mount)
-      try {
-        await macRun('/usr/bin/hdiutil', ['attach', '-readonly', '-nobrowse', '-noautoopen', '-mountpoint', mount, file], { cwd: temporary })
-        compareMacTrees(tree, await fingerprintMacApp(path.join(mount, 'Fy1Sync.app')))
-        await assertMacBundleSignature(path.join(mount, 'Fy1Sync.app'), macRun, { cwd: temporary })
-      } finally {
-        await macRun('/usr/bin/hdiutil', ['detach', mount], { cwd: temporary })
-      }
-      artifact.contents = { entries: tree.size, status: 'matches-unpacked-app' }
-    } else {
-      const extracted = path.join(temporary, 'zip')
-      await preflightMacZip(file, tree)
-      await mkdir(extracted)
-      await macRun('/usr/bin/ditto', ['-x', '-k', file, extracted], { cwd: temporary })
-      assert(JSON.stringify((await readdir(extracted)).sort()) === JSON.stringify(['Fy1Sync.app']), 'macOS ZIP must contain only Fy1Sync.app')
-      const extractedApp = path.join(extracted, 'Fy1Sync.app')
-      compareMacTrees(tree, await fingerprintMacApp(extractedApp))
-      await assertMacBundleSignature(extractedApp, macRun, { cwd: temporary })
-      await verifyQuarantineClearance(extractedApp, macRun, { cwd: temporary })
-      artifact.contents = { entries: tree.size, status: 'matches-unpacked-app', quarantineClearance: 'verified' }
-    }
-    artifacts.push(artifact)
-  }
-  const notarizationConfigured = [process.env.APPLE_ID, process.env.APPLE_API_KEY, process.env.APPLE_KEYCHAIN_PROFILE]
-    .some(value => typeof value === 'string' && value.trim().length > 0)
-  if (bundleSignature === 'certificate' && notarizationConfigured) {
-    await macRun('/usr/bin/xcrun', ['stapler', 'validate', directory], { cwd: temporary })
-    await macRun('/usr/sbin/spctl', ['--assess', '--type', 'execute', '--verbose=2', directory], { cwd: temporary })
-  }
-  const report = { target: target.target, bundleSignature, asarEntries: asar.length, toolFiles: actualTools.length, signatureChanges, artifacts,
-    ffmpegBuildId: lock.ffmpegBuildId, status: 'local-evaluation-only', validation: 'macOS-native', runtimeSmoke: 'passed' }
   const evidence = process.env.STREAM_SYNC_PACKAGE_EVIDENCE ? path.resolve(root, process.env.STREAM_SYNC_PACKAGE_EVIDENCE) : temporary
   assert(evidence.startsWith(path.join(root, '.runtime-cache') + path.sep), 'Package evidence must stay under .runtime-cache')
-  await mkdir(evidence, { recursive: true })
-  await writeFile(path.join(evidence, `package-report-mac-${target.arch}.json`), JSON.stringify(report, null, 2) + '\n')
-  console.log(JSON.stringify(report, null, 2))
+  try {
+    const asarPath = path.join(resources, 'app.asar')
+    const asar = listPackage(asarPath).map(name => name.replaceAll('\\', '/').replace(/^\//, ''))
+    const metadata = JSON.parse(extractFile(asarPath, 'package.json').toString('utf8'))
+    assert(metadata.name === 'fy1sync' && metadata.version === version, 'Unexpected macOS application metadata')
+    for (const name of asar) assert(/^(?:package\.json|electron(?:\/(?:main|preload|login-card-preload|network-runtime)\.cjs)?|electron\/icon\.png|client(?:\/assets)?|client\/index\.html|client\/assets\/[A-Za-z0-9_.-]+\.(?:js|css|wasm|woff2))$/.test(name), 'Unexpected macOS ASAR entry: ' + name)
+    assert(extractFile(asarPath, 'electron/icon.png').equals(await readFile(path.join(root, 'packaging', 'icon.png'))), 'macOS runtime icon differs from release artwork')
+    const network = statFile(asarPath, 'electron/network-runtime.cjs'), physical = await lstat(path.join(resources, 'app.asar.unpacked', 'electron', 'network-runtime.cjs'))
+    assert(network.unpacked && physical.isFile() && !physical.isSymbolicLink() && physical.size === network.size && physical.size > 0, 'Physical macOS network runtime differs from ASAR')
+    const executable = path.join(directory, 'Contents', 'MacOS', 'Fy1Sync'), info = await stat(executable)
+    assert(info.isFile() && (info.mode & 0o111) !== 0 && machoArchitectures(await readFile(executable)).includes(target.arch), 'macOS application executable CPU/permission differs')
+    const plist = JSON.parse(await macRun('/usr/bin/plutil', ['-convert', 'json', '-o', '-', path.join(directory, 'Contents', 'Info.plist')]))
+    assert(plist.CFBundleIdentifier === 'cn.fy1ng.fy1sync' && plist.CFBundleShortVersionString === version, 'macOS bundle metadata differs')
+    assert(plist.LSMinimumSystemVersion === macMinimumSystemVersion, 'macOS bundle minimum system version differs')
+    const bundleSignature = await assertMacBundleSignature(directory)
+    await assertRequiredPackageLicenses({ toolsDir: path.join(resources, 'tools'), electronLicenseDir: resources })
+    const lock = JSON.parse(await readFile(path.join(resources, 'tools', 'tools-lock.json'), 'utf8'))
+    assert(lock.target === target.target && lock.ffmpegRuntimeOrigin === 'native-local-build', 'macOS packaged tools platform/architecture differs')
+    assert(lock.minimumSystemVersion === macMinimumSystemVersion, 'macOS packaged tools minimum system version differs')
+    const sourceLock = JSON.parse(await readFile(path.join(root, 'packaging', 'ffmpeg', 'build-lock.json'), 'utf8'))
+    const binaries = new Set(['yt-dlp', ...macRuntimeFiles(sourceLock).map(name => 'ffmpeg/' + name)])
+    const inventory = JSON.parse(await readFile(path.join(resources, 'tools', 'inventory.json'), 'utf8'))
+    const tree = await fingerprintMacApp(directory), actualTools = [...tree].filter(([name, entry]) => name.startsWith('Contents/Resources/tools/') && entry.type === 'file').map(([name]) => name.slice('Contents/Resources/tools/'.length))
+    const expected = new Set(inventory.map(entry => entry.file)); expected.add('inventory.json')
+    assert(actualTools.length === expected.size && actualTools.every(name => expected.has(name)), 'macOS tool resource inventory differs')
+    const signatureChanges = []
+    for (const entry of inventory) {
+      assert(typeof entry.file === 'string' && !entry.file.includes('\\') && !entry.file.startsWith('/') && !entry.file.split('/').some(part => !part || part === '.' || part === '..'), 'Invalid tool inventory entry')
+      const file = path.join(resources, 'tools', entry.file)
+      if (binaries.has(entry.file)) {
+        const binaryInfo = await stat(file)
+        assert((binaryInfo.mode & 0o111) !== 0 || entry.file.endsWith('.dylib'), 'Packaged macOS tool is not executable')
+        const architectures = machoArchitectures(await readFile(file))
+        assert(architectures.includes(target.arch) && (entry.file === 'yt-dlp' || architectures.length === 1), 'Packaged native tool CPU differs')
+        if (entry.file.startsWith('ffmpeg/')) assertMacDeploymentTarget(await macRun('/usr/bin/otool', ['-l', file]))
+        if (await checkSignedTool(file, entry, temporary) !== 'original') signatureChanges.push(entry.file)
+      } else {
+        const actual = await fileIdentity(file)
+        assert(actual.size === entry.size && actual.sha256 === entry.sha256, 'macOS packaged tool hash differs: ' + entry.file)
+      }
+    }
+    const smoke = path.join(temporary, 'runtime-smoke')
+    await mkdir(smoke)
+    await verifyMacRuntime(path.join(resources, 'tools', 'ffmpeg'), sourceLock, target.arch, smoke)
+    const toolEnvironment = { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', HOME: smoke, TMPDIR: smoke, LC_ALL: 'C', LANG: 'C' }
+    assert((await macRun(path.join(resources, 'tools', 'yt-dlp'), ['--ignore-config', '--no-cache-dir', '--version'], { cwd: smoke, env: toolEnvironment, timeout: 60_000 })).trim() === lock.ytdlpVersion, 'Packaged macOS yt-dlp failed to start or reported a different version')
+    const artifacts = []
+    for (const extension of ['dmg', 'zip']) {
+      const name = `Fy1Sync-${version}-mac-${target.arch}.${extension}`, file = path.join(release, name)
+      const artifact = { file, ...await fileIdentity(file) }
+      if (extension === 'dmg') {
+        await macRun('/usr/bin/hdiutil', ['verify', file], { cwd: temporary })
+        const mount = path.join(temporary, 'dmg')
+        await mkdir(mount)
+        try {
+          await macRun('/usr/bin/hdiutil', ['attach', '-readonly', '-nobrowse', '-noautoopen', '-mountpoint', mount, file], { cwd: temporary })
+          compareMacTrees(tree, await fingerprintMacApp(path.join(mount, 'Fy1Sync.app')))
+          await assertMacBundleSignature(path.join(mount, 'Fy1Sync.app'), macRun, { cwd: temporary })
+        } finally {
+          await macRun('/usr/bin/hdiutil', ['detach', mount], { cwd: temporary })
+        }
+        artifact.contents = { entries: tree.size, status: 'matches-unpacked-app' }
+      } else {
+        const extracted = path.join(temporary, 'zip')
+        await preflightMacZip(file, tree)
+        await mkdir(extracted)
+        await macRun('/usr/bin/ditto', ['-x', '-k', file, extracted], { cwd: temporary })
+        assert(JSON.stringify((await readdir(extracted)).sort()) === JSON.stringify(['Fy1Sync.app']), 'macOS ZIP must contain only Fy1Sync.app')
+        const extractedApp = path.join(extracted, 'Fy1Sync.app')
+        compareMacTrees(tree, await fingerprintMacApp(extractedApp))
+        await assertMacBundleSignature(extractedApp, macRun, { cwd: temporary })
+        await verifyQuarantineClearance(extractedApp, macRun, { cwd: temporary })
+        artifact.contents = { entries: tree.size, status: 'matches-unpacked-app', quarantineClearance: 'verified' }
+      }
+      artifacts.push(artifact)
+    }
+    const notarizationConfigured = [process.env.APPLE_ID, process.env.APPLE_API_KEY, process.env.APPLE_KEYCHAIN_PROFILE]
+      .some(value => typeof value === 'string' && value.trim().length > 0)
+    if (bundleSignature === 'certificate' && notarizationConfigured) {
+      await macRun('/usr/bin/xcrun', ['stapler', 'validate', directory], { cwd: temporary })
+      await macRun('/usr/sbin/spctl', ['--assess', '--type', 'execute', '--verbose=2', directory], { cwd: temporary })
+    }
+    const report = { target: target.target, bundleSignature, asarEntries: asar.length, toolFiles: actualTools.length, signatureChanges, artifacts,
+      ffmpegBuildId: lock.ffmpegBuildId, status: 'local-evaluation-only', validation: 'macOS-native', runtimeSmoke: 'passed' }
+    await mkdir(evidence, { recursive: true })
+    await writeFile(path.join(evidence, `package-report-mac-${target.arch}.json`), JSON.stringify(report, null, 2) + '\n')
+    console.log(JSON.stringify(report, null, 2))
+  } finally {
+    if (evidence !== temporary) await rm(temporary, { recursive: true, force: true }).catch(() => {})
+  }
 }
 
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {

@@ -253,6 +253,7 @@ jobs:
         run: |
           if [ -n "$GITCODE_TOKEN" ]; then
             askpass="$(mktemp)"
+            trap 'rm -f "$askpass"' EXIT
             chmod 700 "$askpass"
             cat <<'EOF' > "$askpass"
           #!/usr/bin/env sh
@@ -263,6 +264,7 @@ jobs:
           EOF
             GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$askpass" node scripts/sync-gitcode-readme.mjs --remote https://gitcode.com/Fy1ng/Fy1Sync.git --source HEAD --branch main --tag "$GITHUB_REF_NAME"
             rm -f "$askpass"
+            trap - EXIT
           fi
           node scripts/sync-gitcode-release.mjs --dir .release-final --notes-file .runtime-cache/RELEASE-NOTES.md --target-commitish "${GITHUB_SHA}" --if-configured
       - name: Publish signed online update manifest

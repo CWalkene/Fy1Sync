@@ -1,4 +1,4 @@
-import { lstat, mkdir, mkdtemp, readFile, readdir, stat, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -62,50 +62,54 @@ export async function checkLinuxPackage() {
   assert(lock.target === target.target && lock.ffmpegRuntimeOrigin === 'native-local-build', 'Linux tools target differs')
   await mkdir(path.join(root, '.runtime-cache'), { recursive: true })
   const temporary = await mkdtemp(path.join(root, '.runtime-cache', 'check-linux-'))
-  const smoke = path.join(temporary, 'runtime-smoke')
-  await mkdir(smoke)
-  await verifyLinuxRuntime(path.join(tools, 'ffmpeg'), JSON.parse(await readFile(path.join(root, 'packaging', 'ffmpeg', 'build-lock.json'), 'utf8')), target.arch, smoke)
-  const env = { PATH: '/usr/bin:/bin', HOME: smoke, TMPDIR: smoke, LC_ALL: 'C', LANG: 'C' }
-  assert(elfArchitecture(await readFile(path.join(tools, 'yt-dlp'))) === target.arch, 'Packaged Linux yt-dlp CPU differs')
-  assert((await nativeRun(path.join(tools, 'yt-dlp'), ['--ignore-config', '--no-cache-dir', '--version'], { cwd: smoke, env })).trim() === lock.ytdlpVersion, 'Packaged Linux yt-dlp version differs')
-  const artifacts = []
-  for (const extension of ['deb', 'AppImage', 'tar.gz']) {
-    const name = `Fy1Sync-${version}-linux-${target.arch}.${extension}`, file = path.join(release, name)
-    const destination = path.join(temporary, extension)
-    await mkdir(destination)
-    if (extension === 'deb') {
-      const architecture = (await nativeRun('/usr/bin/dpkg-deb', ['--field', file, 'Architecture'])).trim()
-      assert(architecture === (target.arch === 'x64' ? 'amd64' : 'arm64'), 'DEB CPU differs')
-      assert((await nativeRun('/usr/bin/dpkg-deb', ['--field', file, 'Version'])).trim() === version, 'DEB version differs')
-      await nativeRun('/usr/bin/dpkg-deb', ['--extract', file, destination])
-      await comparePayload(tree, path.join(destination, 'opt', 'Fy1Sync'), 'deb')
-    } else if (extension === 'AppImage') {
-      assert(elfArchitecture(await readFile(file)) === target.arch, 'AppImage CPU differs')
-      await nativeRun(file, ['--appimage-extract'], { cwd: destination, timeout: 300_000 })
-      // AppImage adds its launcher and desktop integration beside the identical application payload.
-      const actual = new Map()
-      for (const [relative] of tree.files) {
-        try { actual.set(relative, await fileIdentity(path.join(destination, 'squashfs-root', relative))) }
-        catch (error) { if (relative !== debProfile || error.code !== 'ENOENT') throw error }
-      }
-      compareLinuxPayloadFiles(tree.files, actual, 'AppImage')
-    } else {
-      const names = (await nativeRun('/usr/bin/tar', ['-tzf', file])).trim().split('\n')
-      assert(names.length <= 30_000 && names.every(name => !name.startsWith('/') && !name.includes('\\') && !name.split('/').some(part => part === '..' || part === '.')), 'Unsafe Linux TAR path')
-      assert(!/^[lh]/m.test(await nativeRun('/usr/bin/tar', ['-tvzf', file])), 'Linux TAR links are forbidden')
-      const roots = new Set(names.map(name => name.split('/')[0]))
-      assert(roots.size === 1, 'Linux TAR must have one application root')
-      await nativeRun('/usr/bin/tar', ['-xzf', file, '--strip-components=1', '-C', destination])
-      await comparePayload(tree, destination, 'tar.gz')
-    }
-    artifacts.push({ ...await fileIdentity(file), contents: 'matches-unpacked-app' })
-  }
-  const report = { target: target.target, version, artifacts, toolFiles: inventory.length, validation: 'linux-native', runtimeSmoke: 'passed' }
   const evidence = path.resolve(root, process.env.STREAM_SYNC_PACKAGE_EVIDENCE ?? temporary)
   assert(evidence.startsWith(path.join(root, '.runtime-cache') + path.sep), 'Linux package evidence must stay under .runtime-cache')
-  await mkdir(evidence, { recursive: true })
-  await writeFile(path.join(evidence, `package-report-linux-${target.arch}.json`), JSON.stringify(report, null, 2) + '\n')
-  console.log(JSON.stringify(report, null, 2))
+  try {
+    const smoke = path.join(temporary, 'runtime-smoke')
+    await mkdir(smoke)
+    await verifyLinuxRuntime(path.join(tools, 'ffmpeg'), JSON.parse(await readFile(path.join(root, 'packaging', 'ffmpeg', 'build-lock.json'), 'utf8')), target.arch, smoke)
+    const env = { PATH: '/usr/bin:/bin', HOME: smoke, TMPDIR: smoke, LC_ALL: 'C', LANG: 'C' }
+    assert(elfArchitecture(await readFile(path.join(tools, 'yt-dlp'))) === target.arch, 'Packaged Linux yt-dlp CPU differs')
+    assert((await nativeRun(path.join(tools, 'yt-dlp'), ['--ignore-config', '--no-cache-dir', '--version'], { cwd: smoke, env })).trim() === lock.ytdlpVersion, 'Packaged Linux yt-dlp version differs')
+    const artifacts = []
+    for (const extension of ['deb', 'AppImage', 'tar.gz']) {
+      const name = `Fy1Sync-${version}-linux-${target.arch}.${extension}`, file = path.join(release, name)
+      const destination = path.join(temporary, extension)
+      await mkdir(destination)
+      if (extension === 'deb') {
+        const architecture = (await nativeRun('/usr/bin/dpkg-deb', ['--field', file, 'Architecture'])).trim()
+        assert(architecture === (target.arch === 'x64' ? 'amd64' : 'arm64'), 'DEB CPU differs')
+        assert((await nativeRun('/usr/bin/dpkg-deb', ['--field', file, 'Version'])).trim() === version, 'DEB version differs')
+        await nativeRun('/usr/bin/dpkg-deb', ['--extract', file, destination])
+        await comparePayload(tree, path.join(destination, 'opt', 'Fy1Sync'), 'deb')
+      } else if (extension === 'AppImage') {
+        assert(elfArchitecture(await readFile(file)) === target.arch, 'AppImage CPU differs')
+        await nativeRun(file, ['--appimage-extract'], { cwd: destination, timeout: 300_000 })
+        // AppImage adds its launcher and desktop integration beside the identical application payload.
+        const actual = new Map()
+        for (const [relative] of tree.files) {
+          try { actual.set(relative, await fileIdentity(path.join(destination, 'squashfs-root', relative))) }
+          catch (error) { if (relative !== debProfile || error.code !== 'ENOENT') throw error }
+        }
+        compareLinuxPayloadFiles(tree.files, actual, 'AppImage')
+      } else {
+        const names = (await nativeRun('/usr/bin/tar', ['-tzf', file])).trim().split('\n')
+        assert(names.length <= 30_000 && names.every(name => !name.startsWith('/') && !name.includes('\\') && !name.split('/').some(part => part === '..' || part === '.')), 'Unsafe Linux TAR path')
+        assert(!/^[lh]/m.test(await nativeRun('/usr/bin/tar', ['-tvzf', file])), 'Linux TAR links are forbidden')
+        const roots = new Set(names.map(name => name.split('/')[0]))
+        assert(roots.size === 1, 'Linux TAR must have one application root')
+        await nativeRun('/usr/bin/tar', ['-xzf', file, '--strip-components=1', '-C', destination])
+        await comparePayload(tree, destination, 'tar.gz')
+      }
+      artifacts.push({ ...await fileIdentity(file), contents: 'matches-unpacked-app' })
+    }
+    const report = { target: target.target, version, artifacts, toolFiles: inventory.length, validation: 'linux-native', runtimeSmoke: 'passed' }
+    await mkdir(evidence, { recursive: true })
+    await writeFile(path.join(evidence, `package-report-linux-${target.arch}.json`), JSON.stringify(report, null, 2) + '\n')
+    console.log(JSON.stringify(report, null, 2))
+  } finally {
+    if (evidence !== temporary) await rm(temporary, { recursive: true, force: true }).catch(() => {})
+  }
 }
 
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {

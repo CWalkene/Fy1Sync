@@ -59,7 +59,7 @@
     "@types/node": "25.9.1",
     "@types/react": "19.2.15",
     "@types/react-dom": "19.2.3",
-    "@types/ws": "^8.18.2",
+    "@types/ws": "8.18.2",
     "@vitejs/plugin-react": "6.0.2",
     "electron": "44.9.3",
     "electron-builder": "26.15.3",
@@ -68,7 +68,7 @@
     "typescript": "6.0.3",
     "vite": "8.3.5",
     "vitest": "4.1.12",
-    "ws": "^8.23.0"
+    "ws": "8.23.0"
   },
   "overrides": {
     "undici@^7.0.0": "$undici",

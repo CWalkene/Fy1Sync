@@ -219,11 +219,17 @@ async function retainApplicationLicenses(licenses) {
       if (response.status !== 200 || !response.body) throw new Error('Locked Rust source unavailable: ' + name)
       const temporary = path.join(task, `${name}-${version}.crate.partial`), handle = await open(temporary, 'w')
       let length = 0
+      let completed = false
       try {
-        for await (const bytes of response.body) { length += bytes.length; if (length > 16 * 1048576) throw new Error('Rust source exceeds size limit'); await handle.writeFile(bytes) }
-      } finally { await handle.close() }
-      if (!length || await hash(temporary) !== checksum) { await rm(temporary, { force: true }); throw new Error('Rust source checksum differs from Cargo.lock: ' + name) }
-      await rename(temporary, archive)
+        try {
+          for await (const bytes of response.body) { length += bytes.length; if (length > 16 * 1048576) throw new Error('Rust source exceeds size limit'); await handle.writeFile(bytes) }
+        } finally { await handle.close() }
+        if (!length || await hash(temporary) !== checksum) throw new Error('Rust source checksum differs from Cargo.lock: ' + name)
+        await rename(temporary, archive)
+        completed = true
+      } finally {
+        if (!completed) await rm(temporary, { force: true }).catch(() => {})
+      }
     }
     const entryNames = (await run(tar, ['-tf', archive])).split(/\r?\n/)
     const selected = entryNames.filter(item => item.startsWith(`${name}-${version}/`) && item.split('/').length === 2 && /^(LICENSE|LICENCE|COPYING|NOTICE)(?:$|[._-])/i.test(item.split('/')[1]))
@@ -269,7 +275,7 @@ const sourceName = nativeBuild?.sourceName ?? 'fy1sync-ffmpeg-' + lock.ffmpegBui
 const runtimeFiles = nativeBuild ? manifest.assertions.files.map(entry => entry.name).sort() : ['avcodec-63.dll', 'avfilter-12.dll', 'avformat-63.dll', 'avutil-61.dll', 'ffmpeg.exe', 'ffprobe.exe', 'swscale-10.dll']
 await extractManifestArchive(runtimeName, path.join(output, 'ffmpeg'), manifest, runtimeFiles)
 const ffmpegSource = await extractManifestArchive(sourceName, path.join(work, 'ffmpeg-source'), manifest)
-const provider = await extract('provider-source.tar.gz', path.join(work, 'provider'), 'bgutil-ytdlp-pot-provider-2.0.2')
+const provider = await extract('provider-source.tar.gz', path.join(work, 'provider'), `bgutil-ytdlp-pot-provider-${lock.providerVersion}`)
 const ytSource = await extract('yt-dlp-source.tar.gz', path.join(work, 'ytdlp-source'), 'yt-dlp')
 const ytdlpAsset = target.platform === 'linux' ? (target.arch === 'arm64' ? 'yt-dlp_linux_aarch64' : 'yt-dlp_linux') : nativeBuild ? 'yt-dlp_macos' : 'yt-dlp.exe'
 const ytdlpName = nativeBuild ? 'yt-dlp' : 'yt-dlp.exe'

@@ -5,5 +5,5 @@
     "types": ["node"]
   },
   "include": ["e2e"],
-  "exclude": ["Stream Sync Player", "Stream Sync Player_Gemini", "dist", "node_modules"]
+  "exclude": ["dist", "node_modules"]
 }

@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto'
+import { createReadStream } from 'node:fs'
 import { lstat, readFile, readdir } from 'node:fs/promises'
 import net from 'node:net'
 import path from 'node:path'
+import { Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { expectedReleasePackages, validateReleaseVersion } from './render-release-notes.mjs'
 
@@ -10,6 +12,8 @@ const API_ORIGIN = 'https://api.gitcode.com'
 const DEFAULT_OWNER = 'Fy1ng'
 const DEFAULT_REPO = 'Fy1Sync'
 const CHECKSUMS_FILE = 'SHA256SUMS.txt'
+const API_TIMEOUT_MS = 60_000
+const UPLOAD_TIMEOUT_MS = 15 * 60_000
 
 function assertSafeHttpsUrl(rawUrl) {
   let parsed
@@ -21,10 +25,36 @@ function assertSafeHttpsUrl(rawUrl) {
   if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) {
     throw new Error('GitCode upload URL must use standard HTTPS without embedded credentials')
   }
-  if (parsed.hostname === 'localhost' || net.isIP(parsed.hostname) !== 0) {
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, '')
+  if (
+    host === 'localhost'
+    || host.endsWith('.localhost')
+    || host.endsWith('.local')
+    || host.endsWith('.internal')
+    || net.isIP(host) !== 0
+    || !host.includes('.')
+  ) {
     throw new Error('GitCode upload URL must use a public domain hostname')
   }
   return parsed.href
+}
+
+async function hashFileStream(filePath) {
+  const digest = createHash('sha256')
+  let bytes = 0
+  for await (const chunk of createReadStream(filePath)) {
+    bytes += chunk.byteLength
+    digest.update(chunk)
+  }
+  return { bytes, sha256: digest.digest('hex') }
+}
+
+function requireCliValue(argv, index, flag) {
+  const value = argv[index]
+  if (typeof value !== 'string' || !value || value.startsWith('--')) {
+    throw new Error(`Missing value for ${flag}`)
+  }
+  return value
 }
 
 export function parseSha256Sums(text) {
@@ -57,17 +87,16 @@ async function verifyLocalArtifacts(directory, version) {
     if (!info.isFile() || info.isSymbolicLink() || info.size <= 0) {
       throw new Error(`Invalid release artifact file: ${name}`)
     }
-    const payload = await readFile(filePath)
-    if (payload.byteLength !== info.size) {
+    const { bytes, sha256 } = await hashFileStream(filePath)
+    if (bytes !== info.size) {
       throw new Error(`Artifact size changed during verification: ${name}`)
     }
-    const sha256 = createHash('sha256').update(payload).digest('hex')
     files.push({
       name,
       filePath,
       size: info.size,
       sha256,
-      text: name === CHECKSUMS_FILE ? payload.toString('utf8') : undefined,
+      text: name === CHECKSUMS_FILE ? await readFile(filePath, 'utf8') : undefined,
     })
   }
   return files
@@ -77,6 +106,8 @@ async function apiJson(fetchImpl, endpoint, token, init = {}) {
   const url = `${API_ORIGIN}${endpoint}`
   const response = await fetchImpl(url, {
     ...init,
+    redirect: 'error',
+    signal: AbortSignal.timeout(API_TIMEOUT_MS),
     headers: {
       Accept: 'application/json',
       Authorization: `Bearer ${token}`,
@@ -107,7 +138,12 @@ async function fetchRemoteChecksumsText(fetchImpl, asset, token) {
     if (new URL(safeUrl).origin === API_ORIGIN && token) {
       headers.Authorization = `Bearer ${token}`
     }
-    const response = await fetchImpl(safeUrl, { method: 'GET', headers })
+    const response = await fetchImpl(safeUrl, {
+      method: 'GET',
+      headers,
+      redirect: 'error',
+      signal: AbortSignal.timeout(API_TIMEOUT_MS),
+    })
     return response.ok ? await response.text() : null
   } catch {
     return null
@@ -217,17 +253,31 @@ export async function syncGitcodeRelease({
     const extraHeaders = ticket?.headers && typeof ticket.headers === 'object' && !Array.isArray(ticket.headers)
       ? Object.fromEntries(Object.entries(ticket.headers).filter(([k, v]) => typeof k === 'string' && typeof v === 'string'))
       : {}
-    const payload = await readFile(item.filePath)
-    if (payload.byteLength !== item.size) {
-      throw new Error(`Artifact size changed during upload: ${item.name}`)
+    const useStream = fetchImpl === globalThis.fetch && item.name !== CHECKSUMS_FILE
+    let body
+    if (useStream) {
+      const current = await lstat(item.filePath)
+      if (!current.isFile() || current.isSymbolicLink() || current.size !== item.size) {
+        throw new Error(`Artifact size changed during upload: ${item.name}`)
+      }
+      body = Readable.toWeb(createReadStream(item.filePath))
+    } else {
+      const payload = await readFile(item.filePath)
+      if (payload.byteLength !== item.size) {
+        throw new Error(`Artifact size changed during upload: ${item.name}`)
+      }
+      body = payload
     }
     const putResponse = await fetchImpl(uploadUrl, {
       method: 'PUT',
+      redirect: 'error',
+      signal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
       headers: {
-        'Content-Length': String(payload.byteLength),
+        'Content-Length': String(item.size),
         ...extraHeaders,
       },
-      body: payload,
+      body,
+      ...(useStream ? { duplex: 'half' } : {}),
     })
     if (!putResponse.ok) {
       throw new Error(`Uploading ${item.name} to GitCode storage failed with HTTP ${putResponse.status}`)
@@ -248,10 +298,10 @@ function parseCliArgs(argv) {
   }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
-    if (arg === '--dir') options.dir = path.resolve(root, argv[++i])
-    else if (arg === '--notes-file') options.notesFile = path.resolve(root, argv[++i])
-    else if (arg === '--version') options.version = argv[++i]
-    else if (arg === '--target-commitish') options.targetCommitish = argv[++i]
+    if (arg === '--dir') options.dir = path.resolve(root, requireCliValue(argv, ++i, arg))
+    else if (arg === '--notes-file') options.notesFile = path.resolve(root, requireCliValue(argv, ++i, arg))
+    else if (arg === '--version') options.version = requireCliValue(argv, ++i, arg)
+    else if (arg === '--target-commitish') options.targetCommitish = requireCliValue(argv, ++i, arg)
     else if (arg === '--if-configured') options.ifConfigured = true
     else throw new Error(`Unsupported argument: ${arg}`)
   }

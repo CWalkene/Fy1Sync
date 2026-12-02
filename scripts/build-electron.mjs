@@ -6,6 +6,7 @@ import { buildBrowserCredentials } from './build-browser-credentials.mjs'
 
 const root = new URL('../', import.meta.url)
 const noExternal = ['parse5', 'entities', 'undici']
+const minify = process.env.STREAM_SYNC_ELECTRON_DEBUG !== '1'
 
 /** A physical, self-contained Node preload, also used inside WebSocket workers. */
 export async function buildNetworkRuntime(write = true, outDir = 'dist/electron') {
@@ -13,7 +14,7 @@ export async function buildNetworkRuntime(write = true, outDir = 'dist/electron'
     configFile: false, root: fileURLToPath(root), ssr: { noExternal },
     build: {
       ssr: fileURLToPath(new URL('electron/networkRuntime.ts', root)), outDir,
-      emptyOutDir: false, minify: false, sourcemap: true, target: 'node24', write,
+      emptyOutDir: false, minify, sourcemap: true, target: 'node24', write,
       rollupOptions: {
         external: ['electron', /^node:/],
         output: { format: 'cjs', entryFileNames: 'network-runtime.cjs', codeSplitting: false },
@@ -34,7 +35,7 @@ export async function buildElectron(write = true) {
     define: { __BROWSER_CREDENTIALS_SHA256__: JSON.stringify(helper?.sha256 ?? '') },
     ssr: { noExternal },
     build: {
-      ssr: true, outDir: 'dist/electron', emptyOutDir: true, minify: false, sourcemap: true,
+      ssr: true, outDir: 'dist/electron', emptyOutDir: true, minify, sourcemap: true,
       target: 'node24', write,
       rollupOptions: {
         input: { main: fileURLToPath(new URL('electron/main.ts', root)) },
@@ -49,7 +50,7 @@ export async function buildElectron(write = true) {
     configFile: false, root: fileURLToPath(root), ssr: { noExternal },
     build: {
       ssr: fileURLToPath(new URL('electron/preload.ts', root)), outDir: 'dist/electron', emptyOutDir: false,
-      minify: false, sourcemap: true, target: 'node24', write,
+      minify, sourcemap: true, target: 'node24', write,
       rollupOptions: { external: ['electron', /^node:/],
         output: { format: 'cjs', entryFileNames: 'preload.cjs', codeSplitting: false } },
     },
@@ -59,7 +60,7 @@ export async function buildElectron(write = true) {
     configFile: false, root: fileURLToPath(root),
     build: {
       ssr: fileURLToPath(new URL('electron/loginCardPreload.ts', root)), outDir: 'dist/electron', emptyOutDir: false,
-      minify: false, sourcemap: true, target: 'node24', write,
+      minify, sourcemap: true, target: 'node24', write,
       rollupOptions: { external: ['electron', /^node:/],
         output: { format: 'cjs', entryFileNames: 'login-card-preload.cjs', codeSplitting: false } },
     },

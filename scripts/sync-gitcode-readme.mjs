@@ -267,6 +267,14 @@ export async function syncGitcodeBranch({
   }
 }
 
+function requireCliValue(argv, index, flag) {
+  const value = argv[index]
+  if (typeof value !== 'string' || !value || value.startsWith('--')) {
+    throw new Error(`Missing value for ${flag}`)
+  }
+  return value
+}
+
 function parseCliArgs(argv) {
   const options = {
     remote: 'gitcode',
@@ -279,12 +287,12 @@ function parseCliArgs(argv) {
   }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
-    if (arg === '--remote') options.remote = argv[++i]
+    if (arg === '--remote') options.remote = requireCliValue(argv, ++i, arg)
     else if (arg === '--source') {
-      options.source = argv[++i]
+      options.source = requireCliValue(argv, ++i, arg)
       options.sourceExplicit = true
-    } else if (arg === '--branch') options.branch = argv[++i]
-    else if (arg === '--tag') options.tag = argv[++i]
+    } else if (arg === '--branch') options.branch = requireCliValue(argv, ++i, arg)
+    else if (arg === '--tag') options.tag = requireCliValue(argv, ++i, arg)
     else if (arg === '--dry-run') options.dryRun = true
     else if (arg === '--print-readme') options.printReadme = true
     else throw new Error(`Unsupported argument: ${arg}`)

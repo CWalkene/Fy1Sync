@@ -5,8 +5,6 @@ import { defineConfig } from 'vitest/config'
 const sharedExclude = [
   '**/node_modules/**',
   '**/dist/**',
-  'Stream Sync Player/**',
-  'Stream Sync Player_Gemini/**',
 ]
 
 export default defineConfig(async () => {

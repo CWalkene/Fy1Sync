@@ -551,6 +551,14 @@ export async function prepareAppUpdateBranch({
   }
 }
 
+function requireCliValue(argv, index, flag) {
+  const value = argv[index]
+  if (typeof value !== 'string' || !value || value.startsWith('--')) {
+    throw new Error(`Missing value for ${flag}`)
+  }
+  return value
+}
+
 function parseCliArgs(argv) {
   const options = {
     branchDir: undefined,
@@ -565,12 +573,12 @@ function parseCliArgs(argv) {
   }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
-    if (arg === '--branch-dir') options.branchDir = path.resolve(root, argv[++i])
-    else if (arg === '--installer') options.installerPath = path.resolve(root, argv[++i])
-    else if (arg === '--version') options.version = argv[++i]
-    else if (arg === '--notes-file') options.notesPath = path.resolve(root, argv[++i])
-    else if (arg === '--source') options.sourcePath = path.resolve(root, argv[++i])
-    else if (arg === '--key') options.privateKeyPath = path.resolve(root, argv[++i])
+    if (arg === '--branch-dir') options.branchDir = path.resolve(root, requireCliValue(argv, ++i, arg))
+    else if (arg === '--installer') options.installerPath = path.resolve(root, requireCliValue(argv, ++i, arg))
+    else if (arg === '--version') options.version = requireCliValue(argv, ++i, arg)
+    else if (arg === '--notes-file') options.notesPath = path.resolve(root, requireCliValue(argv, ++i, arg))
+    else if (arg === '--source') options.sourcePath = path.resolve(root, requireCliValue(argv, ++i, arg))
+    else if (arg === '--key') options.privateKeyPath = path.resolve(root, requireCliValue(argv, ++i, arg))
     else if (arg === '--if-configured') options.ifConfigured = true
     else if (arg === '--require-gitcode') options.requireGitcode = true
     else if (arg === '--no-verify') options.verifyDownloads = false

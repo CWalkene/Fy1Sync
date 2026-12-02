@@ -218,4 +218,44 @@ describe('serialized manual offsets', () => {
     await tick()
     expect(session.offsetBusy).toBe(false)
   })
+
+  it('serializes applyOffset behind an in-flight playback seek without overlapping seeks or deadlock', async () => {
+    const session = await harness()
+    const official = session.engine.element('official')
+    const clock = holdSeeks(official)
+    const playback = session.seekPlayback('official', -5)
+    await tick()
+    expect(clock.targets).toEqual([95])
+
+    const offset = session.applyOffset(8)
+    await tick()
+    // Offset drain waits for playbackDrain to settle before issuing its own seek.
+    expect(clock.targets).toEqual([95])
+
+    clock.finish(95)
+    await tick()
+    expect(clock.targets).toEqual([95, 92])
+
+    clock.finish(92)
+    await expect(playback).resolves.toBe(true)
+    const plan = await offset
+    expect(plan.effectiveOffset).toBe(8)
+    expect(session.flush().appliedRewind.official).toBe(8)
+  })
+
+  it('ignores a stale setPlaying(true) resolution after a newer setPlaying(false)', async () => {
+    const session = await harness()
+    let releasePlay!: () => void
+    vi.spyOn(session.engine, 'setPlaying').mockImplementationOnce(async () => {
+      await new Promise<void>(resolve => { releasePlay = resolve })
+    })
+
+    const stalePlay = session.setPlaying(true)
+    await session.setPlaying(false)
+    expect(session.flush().playing).toBe(false)
+
+    releasePlay()
+    await stalePlay
+    expect(session.flush().playing).toBe(false)
+  })
 })

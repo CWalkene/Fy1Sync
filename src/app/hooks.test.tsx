@@ -12,7 +12,9 @@ import { useRef } from 'react'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 
-import { useChromeInsets, useFullscreen, usePublishedHeight } from './hooks'
+import { useChromeInsets, useFullscreen, useOverlayVisibility, usePublishedHeight } from './hooks'
+import { SessionProvider, useSessionSelector } from './SessionContext'
+import { Session } from './session'
 
 /**
  * jsdom lays nothing out, so `offsetHeight` is 0 everywhere. Defining it per element is how a
@@ -170,5 +172,70 @@ describe('fullscreen errors', () => {
     render(<FullscreenHarness />)
     fireEvent.click(screen.getByRole('button', { name: '切换' }))
     expect(screen.getByRole('alert')).toHaveTextContent('无法切换全屏')
+  })
+
+  it('keeps a stable return reference across re-renders when state does not change', () => {
+    const refs: Array<ReturnType<typeof useFullscreen>> = []
+    function StableHarness({ tick }: { tick: number }) {
+      const target = useRef<HTMLDivElement | null>(null)
+      const fullscreen = useFullscreen(target)
+      refs.push(fullscreen)
+      return <div ref={target}>{tick}</div>
+    }
+    const { rerender } = render(<StableHarness tick={1} />)
+    rerender(<StableHarness tick={2} />)
+    expect(refs[0]).toBe(refs[1])
+  })
+})
+
+describe('useOverlayVisibility cleanup and useSessionSelector', () => {
+  it('cleans up window pointer listeners on repeated pointerDown and unmount', () => {
+    const addSpy = vi.spyOn(window, 'addEventListener')
+    const removeSpy = vi.spyOn(window, 'removeEventListener')
+    function OverlayHarness() {
+      const overlay = useOverlayVisibility(1000)
+      return <div data-testid="overlay" {...overlay.handlers}>{overlay.visible ? 'on' : 'off'}</div>
+    }
+    const { unmount } = render(<OverlayHarness />)
+    const node = screen.getByTestId('overlay')
+    fireEvent.pointerDown(node)
+    fireEvent.pointerDown(node)
+    expect(addSpy.mock.calls.filter(([type]) => String(type) === 'pointerup')).toHaveLength(2)
+    expect(removeSpy.mock.calls.filter(([type]) => String(type) === 'pointerup')).toHaveLength(1)
+    unmount()
+    expect(removeSpy.mock.calls.filter(([type]) => String(type) === 'pointerup')).toHaveLength(2)
+    addSpy.mockRestore()
+    removeSpy.mockRestore()
+  })
+
+  it('re-renders useSessionSelector only when the selected slice changes', async () => {
+    const session = new Session()
+    let renders = 0
+    function SelectorProbe() {
+      renders += 1
+      const mainRole = useSessionSelector(snapshot => snapshot.mainRole)
+      return <output data-testid="role">{mainRole}</output>
+    }
+    try {
+      render(
+        <SessionProvider session={session}>
+          <SelectorProbe />
+        </SessionProvider>,
+      )
+      expect(renders).toBe(1)
+      act(() => {
+        session.notice('info', 'unrelated')
+        session.flush()
+      })
+      expect(renders).toBe(1)
+      act(() => {
+        session.swapRoles()
+        session.flush()
+      })
+      expect(renders).toBe(2)
+      expect(screen.getByTestId('role')).toHaveTextContent('commentary')
+    } finally {
+      session.dispose()
+    }
   })
 })

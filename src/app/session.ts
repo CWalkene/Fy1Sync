@@ -369,6 +369,7 @@ export class Session {
   private observationTimer: ReturnType<typeof setInterval> | null = null
   private observationAt: number | null = null
   private diagnosticNotifyAt = 0
+  private lastDiagnosticSummaryKey = '|'
   private continuity = { official: 0, commentary: 0 }
   private observationRevision = { official: 0, commentary: 0 }
   private reconnectPending = false
@@ -400,7 +401,9 @@ export class Session {
         },
         sample: async () => {},
         snapshot: (role) => this.engine.snapshot(role),
-        canStart: () => SOURCE_ROLES.every(role => this.isSyncReady(role)),
+        canStart: () => SOURCE_ROLES.every(role => this.isSyncReady(role))
+          && !this.liveCatchup && !this.offsetDrain && this.playbackPending === 0
+          && !this.streamRecovery && !this.peerWaitHold && !this.pipPresentationReduced,
         hasProfile: () => true,
         seek: (role, target) => this.seekAutomatically(role, target, false),
         seekManual: (role, target) => this.seekAutomatically(role, target, true),
@@ -1041,6 +1044,7 @@ export class Session {
    */
   private watchPicture(role: SourceRole, generation: number): void {
     const timer = setTimeout(() => {
+      this.pictureTimers.delete(timer)
       if (generation !== this.sourceGeneration[role] || this.disposed) return
       const state = this.engine.getState()[role]
       if (state.status === 'empty' || state.status === 'error' || state.firstFrame) return
@@ -1050,7 +1054,6 @@ export class Session {
       this.notice('warn', `${roleName(role)}暂未出画面，${qualities > 1 ? '请切换清晰度或重新载入' : '请重新载入'}`)
     }, PICTURE_TIMEOUT_MS)
     this.pictureTimers.add(timer)
-    setTimeout(() => this.pictureTimers.delete(timer), PICTURE_TIMEOUT_MS + 1)
   }
 
   unloadSource(role: SourceRole): void {
@@ -1169,9 +1172,10 @@ export class Session {
       this.cancelStreamRecovery(false)
       this.emitManualIntervention('pause')
     }
-    ++this.playbackIntentRevision
+    const intent = ++this.playbackIntentRevision
     this.playingValue = playing
     await this.engine.setPlaying(playing)
+    if (this.disposed || intent !== this.playbackIntentRevision) return
     const state = this.engine.getState()
     // An autoplay refusal leaves the element paused; reporting "playing" would leave the
     // button in a state the user cannot correct.
@@ -1476,11 +1480,14 @@ export class Session {
     if (this.disposed || intent !== this.playbackIntentRevision) return false
 
     return new Promise<boolean>(resolve => {
+      let settled = false
       const finish = (completed: boolean) => {
-        const active = this.peerWaitHold
-        if (!active) return
-        clearInterval(active.timer)
-        this.peerWaitHold = null
+        if (settled) return
+        settled = true
+        clearInterval(timer)
+        if (this.peerWaitHold?.resolve === finish) {
+          this.peerWaitHold = null
+        }
         this.pausedClock = null
         this.notify()
         if (completed && !this.disposed && intent === this.playbackIntentRevision) {
@@ -1508,16 +1515,13 @@ export class Session {
   cancelPeerSyncWait(resume = false): void {
     const active = this.peerWaitHold
     if (!active) return
-    clearInterval(active.timer)
-    this.peerWaitHold = null
-    this.pausedClock = null
     active.resolve(false)
     if (resume && !this.disposed) {
       ++this.playbackIntentRevision
       this.playingValue = true
       void this.engine.setPlaying(true).finally(() => this.notify())
+      this.notify()
     }
-    this.notify()
   }
 
   /**
@@ -1597,7 +1601,7 @@ export class Session {
     const offsets = this.offsetDrain
     ++this.playbackPending
     const operation = this.playbackDrain.then(async (): Promise<GroupShiftResult> => {
-      if (automatic) { await automatic.done; automatic.capture() }
+      if (automatic) { await automatic.done.catch(() => false); automatic.capture() }
       if (offsets) await offsets
       if (this.disposed || SOURCE_ROLES.some(role => generations[role] !== this.sourceGeneration[role])) return empty('superseded')
       const snapO = this.engine.snapshot('official')
@@ -1704,7 +1708,7 @@ export class Session {
     const offsets = this.offsetDrain
     ++this.playbackPending
     const operation = this.playbackDrain.then(async () => {
-      if (automatic) { await automatic.done; automatic.capture() }
+      if (automatic) { await automatic.done.catch(() => false); automatic.capture() }
       if (offsets) await offsets
       if (this.disposed || generation !== this.sourceGeneration[role]) return false
       const before = this.engine.snapshot(role)
@@ -1780,15 +1784,20 @@ export class Session {
 
   private startOffsetDrain(): void {
     if (this.offsetDrain || !this.pendingOffset) return
+    // Snapshot the current playback seek chain so offset seeks never overlap with in-flight
+    // playback seeks, while letting newly queued playback seeks wait on this drain without deadlock.
+    const playback = this.playbackDrain
     // Queue the first step as well, so synchronous inputs coalesce before any seek.
     this.offsetDrain = Promise.resolve().then(async () => {
+      await playback
       while (this.pendingOffset) {
+        if (this.playbackDrain !== playback) break
         const request = this.pendingOffset
         this.pendingOffset = null
         try {
           const interrupted = this.interruptedAutomaticSeek
           if (interrupted) {
-            await interrupted.done
+            await interrupted.done.catch(() => false)
             if (this.interruptedAutomaticSeek === interrupted) this.interruptedAutomaticSeek = null
             interrupted.capture()
           }
@@ -2233,10 +2242,12 @@ export class Session {
     appliedAfterSeek = 0,
   ): Promise<void> {
     const role = pipeline.role
+    const automatic = this.automaticSeek
+    const offsets = this.offsetDrain
     const operation = this.playbackDrain.then(async () => {
       try {
-        if (this.automaticSeek) { await this.automaticSeek.done; this.automaticSeek.capture() }
-        if (this.offsetDrain) await this.offsetDrain
+        if (automatic) { await automatic.done.catch(() => false); automatic.capture() }
+        if (offsets) await offsets
         if (this.disposed || this.streamRecovery !== pipeline || pipeline.catchupToken !== token
           || this.sourceGeneration[role] !== generation) return
         await this.engine.seek(role, target)
@@ -2536,7 +2547,14 @@ export class Session {
         this.triggerRecoverySync({ kind, driftSeconds, role: promptRole })
       }
     }
-    if (diagnosticChanged || at - this.diagnosticNotifyAt >= 1000) {
+    const officialSummary = this.diagnostics.summary('official')
+    const commentarySummary = this.diagnostics.summary('commentary')
+    const hasOngoingStall = Boolean(officialSummary?.ongoing || commentarySummary?.ongoing)
+    const summaryKey = formatDiagnosticKey(officialSummary, commentarySummary)
+    const summaryChanged = summaryKey !== this.lastDiagnosticSummaryKey
+    const inRecovery = this.streamRecovery !== null || this.playbackRecovery !== null
+    if (diagnosticChanged || summaryChanged || ((hasOngoingStall || inRecovery) && at - this.diagnosticNotifyAt >= 1000)) {
+      this.lastDiagnosticSummaryKey = summaryKey
       this.diagnosticNotifyAt = at
       this.notify()
     }
@@ -2578,7 +2596,16 @@ export class Session {
       holdPair?: boolean
     },
   ): Promise<AutoSyncRunResult> {
-    if (!authorize && (!this.autoSync.autoApplyAuthorized || this.autoSync.isRunning)) {
+    if (!authorize && (
+      !this.autoSync.autoApplyAuthorized
+      || this.autoSync.isRunning
+      || this.liveCatchup !== null
+      || this.offsetDrain !== null
+      || this.playbackPending > 0
+      || this.streamRecovery !== null
+      || this.peerWaitHold !== null
+      || this.pipPresentationReduced
+    )) {
       if (!this.autoSync.isRunning && this.playbackRecovery?.phase === 'syncing') {
         this.playbackRecovery = this.stripRecoveryPhase(this.playbackRecovery)
         this.notify()
@@ -2716,9 +2743,10 @@ export class Session {
     this.stopScheduler()
     const intervalMs = this.settingsValue.autoSyncIntervalSeconds * 1000
     this.schedulerDeadline = this.now() + intervalMs
-    this.autoSync.startScheduler(() => {
+    this.autoSync.startSchedulerTick(() => {
       this.schedulerDeadline = this.now() + intervalMs
-      return this.applied
+      this.notify()
+      void this.executeSync(false)
     })
     this.notify()
   }
@@ -3128,7 +3156,8 @@ export class Session {
     } else this.pausedClock = null
     const released = paused ? this.timeline.releaseAll() : this.timeline.advance(mediaTime)
     const visible: DanmakuMessage[] = []
-    let merged = false
+    const mergedCounts = new Map<string, number>()
+    let superChatUpdated = false
     for (const message of released) {
       if (message.superChat && message.room?.startsWith('bilibili:')) {
         const room = message.room as `bilibili:${string}`
@@ -3137,20 +3166,39 @@ export class Session {
           ...copyBilibiliMetadata(message), id: message.id, text: message.text, username: message.user,
           platform: 'bilibili', room, color: 0, level: 0, system: false, receivedAt: message.receivedAt,
         }, this.now())
-        this.notify()
+        superChatUpdated = true
         continue
       }
       const result = this.danmakuProcessor.process(message, mediaTime)
       if (result.kind === 'hide') continue
       if (result.kind === 'merge') {
-        const update = (value: DanmakuMessage) => value.duplicateGroupId === result.groupId ? { ...value, duplicateCount: result.count } : value
-        for (let i = 0; i < visible.length; i++) visible[i] = update(visible[i]!)
-        this.chatLog = this.chatLog.map(update)
-        merged = true
+        if (result.groupId) mergedCounts.set(result.groupId, result.count)
       } else visible.push(result.groupId ? { ...message, duplicateGroupId: result.groupId, duplicateCount: result.count } : message)
     }
+    if (superChatUpdated) this.notify()
+    if (mergedCounts.size > 0) {
+      for (let i = 0; i < visible.length; i++) {
+        const item = visible[i]!
+        const nextCount = item.duplicateGroupId ? mergedCounts.get(item.duplicateGroupId) : undefined
+        if (nextCount !== undefined) visible[i] = { ...item, duplicateCount: nextCount }
+      }
+      let chatLogChanged = false
+      for (let i = 0; i < this.chatLog.length; i++) {
+        const groupId = this.chatLog[i]!.duplicateGroupId
+        if (groupId && mergedCounts.has(groupId)) {
+          chatLogChanged = true
+          break
+        }
+      }
+      if (chatLogChanged) {
+        this.chatLog = this.chatLog.map(item => {
+          const nextCount = item.duplicateGroupId ? mergedCounts.get(item.duplicateGroupId) : undefined
+          return nextCount !== undefined ? { ...item, duplicateCount: nextCount } : item
+        })
+      }
+    }
     if (visible.length > 0) this.recordChat(visible)
-    else if (merged) for (const listener of this.chatListeners) listener()
+    else if (mergedCounts.size > 0) for (const listener of this.chatListeners) listener()
     return visible
   }
 
@@ -3232,6 +3280,7 @@ export class Session {
     this.disposed = true
     this.releaseBuffer?.()
     for (const timer of this.pictureTimers) clearTimeout(timer)
+    this.pictureTimers.clear()
     for (const cancel of this.pendingQualityWaits) cancel()
     for (const role of SOURCE_ROLES) {
       ++this.sourceGeneration[role]
@@ -3248,6 +3297,15 @@ export class Session {
 
 export function roleName(role: SourceRole): string {
   return role === 'official' ? '画面' : '解说'
+}
+
+function formatDiagnosticKey(
+  official: PlaybackStallSummary | null,
+  commentary: PlaybackStallSummary | null,
+): string {
+  const part = (summary: PlaybackStallSummary | null): string =>
+    summary ? `${summary.ongoing ? 1 : 0}:${summary.category}:${summary.hint}:${summary.ongoing ? '' : summary.durationMs}` : ''
+  return `${part(official)}|${part(commentary)}`
 }
 
 function currentBufferedEnd(video: HTMLVideoElement): number | null {

@@ -240,4 +240,47 @@ describe('FrameHashSampler guidance messages', () => {
     expect(localResult.estimate?.status).toBe('ok')
     sampler.dispose()
   })
+
+  it('rolls back inFlight when postMessage throws and clears recoverable worker errors on config change or resetRole', async () => {
+    const videos = { official: makeVideo('official', 10), commentary: makeVideo('commentary', 10) }
+    const revision = { sourceGeneration: 1, observationRevision: 0, continuity: '1:0', seekRevision: 0 }
+    let masks: Array<{ x: number; y: number; w: number; h: number }> = [{ x: 0, y: 0, w: 0.9, h: 0.9 }]
+    const sampler = new FrameHashSampler({
+      video: role => videos[role],
+      revision: () => revision,
+      activeRoles: () => ['official'],
+      config: () => ({ regions: { official: { x: 0, y: 0, w: 1, h: 1 }, commentary: { x: 0, y: 0, w: 1, h: 1 } }, masks }),
+      onStatus: () => {},
+    })
+    grabScaledAsync.mockResolvedValue({
+      ok: true,
+      frame: { width: 2, height: 2, pixels: new Uint8ClampedArray(16), mediaTime: 10, wallTime: 1000 },
+    })
+
+    const postSpy = vi.spyOn(workerInstance!, 'postMessage').mockImplementationOnce(() => {
+      throw new Error('detached buffer')
+    })
+    frameCallbackOfficial!(10)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(postSpy).toHaveBeenCalledTimes(1)
+
+    // Subsequent frame at +0.2s still captures because inFlight was rolled back on throw.
+    frameCallbackOfficial!(10.2)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(postSpy).toHaveBeenCalledTimes(2)
+
+    // Recoverable worker error blocks capture until config changes or resetRole is called.
+    workerInstance!.onmessage?.(new MessageEvent('message', { data: { type: 'error', message: '忽略区域过大' } }))
+    expect(sampler.isCapturing('official')).toBe(false)
+
+    masks = []
+    expect(sampler.isCapturing('official')).toBe(true)
+
+    workerInstance!.onmessage?.(new MessageEvent('message', { data: { type: 'error', message: '画面取样尺寸无效' } }))
+    expect(sampler.isCapturing('official')).toBe(false)
+    sampler.resetRole('official')
+    expect(sampler.isCapturing('official')).toBe(true)
+
+    sampler.dispose()
+  })
 })

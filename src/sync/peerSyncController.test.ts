@@ -919,4 +919,108 @@ describe('PeerSyncController two-peer workflow', () => {
       vi.useRealTimers()
     }
   })
+
+  it('guards createRoom against interleaved leaveRoom, coalesces concurrent fingerprint encoding, and backs off reconnects exponentially', async () => {
+    vi.useFakeTimers()
+    try {
+      const { session, emit, response, sent } = await startFingerprintCalibration()
+      const fp = fingerprint(new Uint8Array(WIDTH * HEIGHT))
+      const readyFrames = Array.from({ length: 8 }, (_, i) => ({ pts: 110 + i / 5, fp }))
+      const exportDeferred = deferred<typeof readyFrames>()
+      const exportSpy = vi.spyOn(session, 'exportPeerFingerprints').mockReturnValue(exportDeferred.promise)
+      const encodeSpy = vi.spyOn(peerFingerprintCodec, 'encodePeerWindow').mockResolvedValue({
+        encoding: 'q8-64x36-deflate', payloadBase64: 'AA==', frameCount: 8, rawBytes: 1, wireBytes: 1,
+      })
+
+      emit({ type: 'fingerprint_request', roomCode: response.roomCode, requestId: 'req-1', fromMemberId: 'host', maxSeconds: 60 })
+      emit({ type: 'fingerprint_request', roomCode: response.roomCode, requestId: 'req-2', fromMemberId: 'other', maxSeconds: 60 })
+      exportDeferred.resolve(readyFrames)
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(exportSpy).toHaveBeenCalledTimes(1)
+      expect(encodeSpy).toHaveBeenCalledTimes(1)
+      expect(sent.filter(msg => msg.type === 'fingerprint_response')).toHaveLength(2)
+
+      // Race test: createRoom superseded by leaveRoom while connect() is pending must not send create_room.
+      const connectGate = deferred<Awaited<ReturnType<PeerSyncApiTransport['connect']>>>()
+      const raceSent: ClientToServerMessage[] = []
+      const raceTransport: PeerSyncApiTransport = {
+        connect: () => connectGate.promise,
+        send: async msg => { raceSent.push(msg); return { ok: true, value: { sent: true } } },
+        disconnect: async () => ({ ok: true, value: { disconnected: true } }),
+        subscribe: () => () => {},
+      }
+      const raceCtrl = new PeerSyncController(session, { transport: raceTransport, perfNow: () => 1_000 })
+      cleanup.push(() => raceCtrl.dispose())
+
+      const creating = raceCtrl.createRoom('房主')
+      await raceCtrl.leaveRoom()
+      connectGate.resolve({
+        ok: true,
+        value: { state: 'connected', endpoint: 'ws://127.0.0.1:5082/v1/sync', protocolVersion: SYNC_PROTOCOL_VERSION, error: null },
+      })
+      await expect(creating).resolves.toBe(false)
+      expect(raceSent.some(msg => msg.type === 'create_room')).toBe(false)
+
+      // Exponential backoff test: 2s -> 4s when reconnect attempts fail.
+      const reconnListeners = new Set<(event: FeatureEvent) => void>()
+      let connectCalls = 0
+      const backoffTransport: PeerSyncApiTransport = {
+        connect: async () => {
+          connectCalls += 1
+          if (connectCalls === 1) {
+            const status = { state: 'connected' as const, endpoint: 'ws://127.0.0.1:5082/v1/sync', protocolVersion: 1, error: null }
+            for (const l of reconnListeners) l({ topic: 'peer-sync', data: { kind: 'status', status } })
+            return { ok: true, value: status }
+          }
+          return { ok: false, code: 'connect-failed', message: 'offline' }
+        },
+        send: async msg => {
+          if (msg.type === 'create_room') {
+            for (const l of reconnListeners) {
+              l({
+                topic: 'peer-sync',
+                data: {
+                  kind: 'message',
+                  message: {
+                    type: 'room_joined',
+                    roomCode: '456789',
+                    memberId: 'm-1',
+                    reconnectToken: 'tok-1',
+                    hostId: 'm-1',
+                    roomRevision: 1,
+                    members: [{ memberId: 'm-1', nickname: '房主', joinedAt: 1, connected: true, anchor: null }],
+                  },
+                },
+              })
+            }
+          }
+          return { ok: true, value: { sent: true } }
+        },
+        disconnect: async () => ({ ok: true, value: { disconnected: true } }),
+        subscribe: l => { reconnListeners.add(l); return () => reconnListeners.delete(l) },
+      }
+      const backoffCtrl = new PeerSyncController(session, { transport: backoffTransport, perfNow: () => 2_000 })
+      cleanup.push(() => backoffCtrl.dispose())
+      await backoffCtrl.createRoom('房主')
+      expect(connectCalls).toBe(1)
+
+      for (const l of reconnListeners) {
+        l({
+          topic: 'peer-sync',
+          data: { kind: 'status', status: { state: 'error', endpoint: 'ws://127.0.0.1:5082/v1/sync', protocolVersion: 1, error: 'drop' } },
+        })
+      }
+      await vi.advanceTimersByTimeAsync(1_900)
+      expect(connectCalls).toBe(1)
+      await vi.advanceTimersByTimeAsync(150)
+      expect(connectCalls).toBe(2)
+      await vi.advanceTimersByTimeAsync(3_900)
+      expect(connectCalls).toBe(2)
+      await vi.advanceTimersByTimeAsync(150)
+      expect(connectCalls).toBe(3)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

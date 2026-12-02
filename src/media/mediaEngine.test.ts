@@ -505,4 +505,36 @@ describe('MediaEngine audio and unload', () => {
     engine.dispose()
     expect(host.childElementCount).toBe(0)
   })
+
+  it('ignores AbortError from play() while still surfacing real autoplay refusal', async () => {
+    const engine = makeEngine()
+    await engine.load('official', descriptor())
+    const element = engine.element('official')
+
+    element.play = () => Promise.reject(Object.assign(new Error('interrupted by pause'), { name: 'AbortError' }))
+    await engine.setPlaying(true)
+    expect(engine.getState().official.error).toBeNull()
+
+    element.play = () => Promise.reject(Object.assign(new Error('autoplay blocked'), { name: 'NotAllowedError' }))
+    await engine.setPlaying(true)
+    expect(engine.getState().official.error?.message).toBe('浏览器拒绝了自动播放')
+  })
+
+  it('cancels pending requestVideoFrameCallback on reload and dispose', async () => {
+    const engine = makeEngine()
+    const element = engine.element('official')
+    const cancelled: number[] = []
+    let seq = 0
+    Object.defineProperties(element, {
+      requestVideoFrameCallback: { configurable: true, value: () => ++seq },
+      cancelVideoFrameCallback: { configurable: true, value: (handle: number) => { cancelled.push(handle) } },
+    })
+
+    await engine.load('official', descriptor())
+    await engine.load('official', descriptor({ url: 'https://example.test/next.mp4' }))
+    expect(cancelled).toEqual([1])
+
+    engine.dispose()
+    expect(cancelled).toEqual([1, 2])
+  })
 })

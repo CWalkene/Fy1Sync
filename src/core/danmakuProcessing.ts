@@ -120,7 +120,12 @@ export class DanmakuProcessor {
     // DouyuEx uses absence of dms as a heuristic. It is explicitly opt-in here.
     if ((message.platform === undefined || message.platform === 'douyu') && this.preferences.filterSuspectedBots && (typeof message.dms !== 'number' || !Number.isFinite(message.dms))) return result('hide', 0, null, 'missing-dms')
     if (this.preferences.duplicateMode === 'all' || message.douyuLotteryActivityId || message.platformActivityKey) return result('show')
-    for (const [key, group] of this.groups) if (group.expiresAt <= mediaTimeSeconds) this.groups.delete(key)
+    // Map insertion order is non-decreasing in expiresAt because mediaTimeSeconds is monotonic
+    // (backward seeks reset the map) and duplicateWindowSeconds is fixed between resets.
+    for (const [key, group] of this.groups) {
+      if (group.expiresAt > mediaTimeSeconds) break
+      this.groups.delete(key)
+    }
     const key = JSON.stringify([message.room ?? '', text])
     const existing = this.groups.get(key)
     if (existing) {

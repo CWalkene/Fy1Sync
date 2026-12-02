@@ -6,7 +6,7 @@
  * a mount point that must publish itself to a non-React owner.
  */
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { displayError, type ErrorDetails } from '../core/errorDetails'
 import { useErrorState } from '../ui/ErrorDetails'
 import type { SourceRole } from '../core/types'
@@ -59,12 +59,18 @@ export function useOverlayVisibility(
   const [pinned, setPinned] = useState(false)
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const pressed = useRef(false)
+  const releasePress = useRef<(() => void) | null>(null)
 
   const clear = useCallback(() => {
     if (timer.current !== null) {
       clearTimeout(timer.current)
       timer.current = null
     }
+  }, [])
+
+  const clearPress = useCallback(() => {
+    releasePress.current?.()
+    releasePress.current = null
   }, [])
 
   const show = useCallback(() => {
@@ -78,17 +84,30 @@ export function useOverlayVisibility(
   }, [clear, idleMs, pinned])
 
   const press = useCallback(() => {
+    clearPress()
     pressed.current = true
     show()
-    const release = (): void => {
+    const cleanup = (): void => {
       pressed.current = false
       window.removeEventListener('pointerup', release, true)
       window.removeEventListener('pointercancel', release, true)
+    }
+    const release = (): void => {
+      if (releasePress.current === cleanup) releasePress.current = null
+      cleanup()
       show()
     }
+    releasePress.current = cleanup
     window.addEventListener('pointerup', release, true)
     window.addEventListener('pointercancel', release, true)
-  }, [show])
+  }, [clearPress, show])
+
+  useEffect(() => {
+    return () => {
+      clearPress()
+      clear()
+    }
+  }, [clearPress, clear])
 
   // Arms the hide on mount, and again whenever `keepVisible` is released, so a bar held
   // open by a pause fades once playback resumes. Reuses `timer.current` rather than a
@@ -296,7 +315,11 @@ export function useFullscreen(target: React.RefObject<HTMLElement | null>): {
     } catch (error) { fail(error) }
   }, [target])
 
-  return { active, toggle, error: error || null, errorDetail }
+  const errorText = error || null
+  return useMemo(
+    () => ({ active, toggle, error: errorText, errorDetail }),
+    [active, toggle, errorText, errorDetail],
+  )
 }
 
 /** A requestAnimationFrame loop that keeps a stable callback identity. */

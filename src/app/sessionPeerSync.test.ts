@@ -254,4 +254,24 @@ describe('Session peer-sync primitives', () => {
     expect(clamped.reason).toBe('edge-clamped')
     expect(session.autoSync.autoApplyAuthorized).toBe(true)
   })
+
+  it('settles beginPeerSyncWait immediately as false when cancelPeerSyncWait is called', async () => {
+    vi.useFakeTimers()
+    const engine = new MediaEngine()
+    const session = new Session({ engine, storage: memoryStorage() })
+    sessions.push(session)
+
+    await session.loadSource('commentary', descriptor({ label: '解说直播' }))
+    primeMediaElement(engine.element('commentary'), { duration: 600, currentTime: 100, seekableStart: 0, seekableEnd: 120 })
+    await session.setPlaying(true)
+
+    const waitPromise = session.beginPeerSyncWait(10)
+    await Promise.resolve()
+    expect(session.flush().peerWait).not.toBeNull()
+
+    session.cancelPeerSyncWait(true)
+    await expect(waitPromise).resolves.toBe(false)
+    expect(session.flush().peerWait).toBeNull()
+    expect(session.flush().playing).toBe(true)
+  })
 })

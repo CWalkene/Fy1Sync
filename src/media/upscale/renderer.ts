@@ -49,6 +49,8 @@ interface Stage {
   name: string
   pipeline: GpuPipeline
   target: GpuTexture
+  targetView: object
+  bindGroup: object | null
   size: OutputSize
   uniform: GpuBuffer | null
   sources: GpuTexture[]
@@ -108,6 +110,7 @@ export class CameraUpscaler {
   private adapter: UpscaleDiagnostics['adapter']
   private readonly timing: UpscaleDiagnostics['timing']
   private readonly pausedFrame = (): void => { if (this.config.video.paused) this.frame(performance.now()) }
+  private readonly onUncapturedError = (): void => { this.fail('render-error') }
 
   private constructor(private readonly config: CreateOptions, device: GpuDevice, context: GpuContext, format: string, adapter: UpscaleDiagnostics['adapter']) {
     this.options = config.options
@@ -119,7 +122,7 @@ export class CameraUpscaler {
     this.sampler = device.createSampler({ minFilter: 'linear', magFilter: 'linear' })
     this.timing = device.features.has('timestamp-query') ? 'timestamp-query' : 'queue-latency'
     device.lost.then(({ reason }) => { if (!this.disposed && reason !== 'destroyed') this.fail('device-lost') }).catch(() => this.fail('device-lost'))
-    device.addEventListener('uncapturederror', () => this.fail('render-error'))
+    device.addEventListener('uncapturederror', this.onUncapturedError)
     config.video.addEventListener('seeked', this.pausedFrame)
     config.video.addEventListener('loadeddata', this.pausedFrame)
     Object.defineProperties(config.canvas, {
@@ -210,7 +213,14 @@ export class CameraUpscaler {
       const buffer = uniform ? this.device.createBuffer({ size: 48, usage: bufferUsage.UNIFORM | bufferUsage.COPY_DST }) : null
       const pipeline = this.pipelines.get(name)
       if (!pipeline) throw new Error(`Missing camera pipeline: ${name}`)
-      this.stages.push({ name, pipeline, target, size, sources, uniform: buffer, external })
+      const targetView = target.createView()
+      let bindGroup: object | null = null
+      if (!external) {
+        const entries: Descriptor[] = buffer ? [{ binding: 0, resource: { buffer } }] : []
+        sources.forEach((texture, textureIndex) => entries.push({ binding: textureIndex + 1, resource: texture.createView() }))
+        bindGroup = this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries })
+      }
+      this.stages.push({ name, pipeline, target, targetView, bindGroup, size, sources, uniform: buffer, external })
       return target
     }
     const original = add('crop', crop, [], true, true)
@@ -268,18 +278,23 @@ export class CameraUpscaler {
       const started = performance.now()
       const external = this.device.importExternalTexture({ source: this.config.video })
       this.stages.forEach((stage, index) => {
-        const entries: Descriptor[] = stage.uniform ? [{ binding: 0, resource: { buffer: stage.uniform } }] : []
-        if (stage.external) entries.push({ binding: 1, resource: external }, { binding: 2, resource: this.sampler })
-        else stage.sources.forEach((texture, textureIndex) => entries.push({ binding: textureIndex + 1, resource: texture.createView() }))
+        const bindGroup = stage.bindGroup ?? this.device.createBindGroup({
+          layout: stage.pipeline.getBindGroupLayout(0),
+          entries: [
+            ...(stage.uniform ? [{ binding: 0, resource: { buffer: stage.uniform } }] : []),
+            { binding: 1, resource: external },
+            { binding: 2, resource: this.sampler },
+          ],
+        })
         const timestampWrites = timer ? { querySet: timer.query,
           ...(index === 0 ? { beginningOfPassWriteIndex: 0 } : {}),
           ...(index === this.stages.length - 1 ? { endOfPassWriteIndex: 1 } : {}),
         } : undefined
-        const pass = encoder.beginRenderPass({ colorAttachments: [{ view: stage.target.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }],
+        const pass = encoder.beginRenderPass({ colorAttachments: [{ view: stage.targetView, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }],
           ...(timestampWrites && (index === 0 || index === this.stages.length - 1) ? { timestampWrites } : {}),
         })
         pass.setPipeline(stage.pipeline)
-        pass.setBindGroup(0, this.device.createBindGroup({ layout: stage.pipeline.getBindGroupLayout(0), entries }))
+        pass.setBindGroup(0, bindGroup)
         pass.draw(3)
         pass.end()
       })
@@ -293,6 +308,7 @@ export class CameraUpscaler {
       this.device.queue.submit([encoder.finish()])
       this.frames++
       if (timer) void timer.read.mapAsync(1).then(() => {
+        if (this.disposed) return
         const times = new BigUint64Array(timer.read.getMappedRange())
         const duration = Number(times[1]! - times[0]!) / 1e6
         timer.read.unmap()
@@ -371,6 +387,9 @@ export class CameraUpscaler {
     else cancelAnimationFrame(this.callback)
     this.config.video.removeEventListener('seeked', this.pausedFrame)
     this.config.video.removeEventListener('loadeddata', this.pausedFrame)
+    this.device.removeEventListener?.('uncapturederror', this.onUncapturedError)
+    Reflect.deleteProperty(this.config.canvas, 'upscaleDiagnostics')
+    Reflect.deleteProperty(this.config.canvas, 'readUpscalePixels')
     this.releaseStages()
     for (const timer of this.timers) { timer.read.destroy(); timer.resolve.destroy(); timer.query.destroy() }
     this.timers = []

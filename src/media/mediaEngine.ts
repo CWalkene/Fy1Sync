@@ -190,6 +190,7 @@ interface RoleRuntime {
   generation: number
   liveHint: boolean | undefined
   detach: (() => void) | null
+  cancelFirstFrame: (() => void) | null
   pendingSeek: {
     target: number
     settle: (ok: boolean) => void
@@ -227,6 +228,7 @@ export class MediaEngine {
         generation: 0,
         liveHint: undefined,
         detach: null,
+        cancelFirstFrame: null,
         pendingSeek: null,
       }
       runtime.detach = this.listen(role, element)
@@ -497,32 +499,53 @@ export class MediaEngine {
 
   /** Mark `firstFrame` once the element presents one; a newer load supersedes the watch. */
   private watchFirstFrame(role: SourceRole, current: () => boolean): void {
-    const element = this.runtime.get(role)?.element
-    if (!element) return
+    const runtime = this.runtime.get(role)
+    if (!runtime) return
+    runtime.cancelFirstFrame?.()
+    runtime.cancelFirstFrame = null
+    const { element } = runtime
     const mark = (): void => {
       if (!current() || this.state[role].firstFrame) return
       this.state[role] = { ...this.state[role], firstFrame: true }
       this.notify()
     }
     if (typeof element.requestVideoFrameCallback === 'function') {
-      element.requestVideoFrameCallback(() => mark())
+      const handle = element.requestVideoFrameCallback(() => {
+        runtime.cancelFirstFrame = null
+        mark()
+      })
+      runtime.cancelFirstFrame = () => {
+        if (typeof element.cancelVideoFrameCallback === 'function') {
+          element.cancelVideoFrameCallback(handle)
+        }
+      }
       return
     }
     // Without the callback, decoded data at the playhead is the closest signal.
     const onData = (): void => {
-      if (!current()) { element.removeEventListener('loadeddata', onData); return }
+      if (!current()) {
+        element.removeEventListener('loadeddata', onData)
+        runtime.cancelFirstFrame = null
+        return
+      }
       if (element.readyState >= element.HAVE_CURRENT_DATA && element.videoWidth > 0) {
         element.removeEventListener('loadeddata', onData)
+        runtime.cancelFirstFrame = null
         mark()
       }
     }
     element.addEventListener('loadeddata', onData)
+    runtime.cancelFirstFrame = () => {
+      element.removeEventListener('loadeddata', onData)
+    }
   }
 
   /** Release the attachment and the element's buffer, keeping the element itself. */
   private teardown(role: SourceRole): void {
     const runtime = this.runtime.get(role)
     if (!runtime) return
+    runtime.cancelFirstFrame?.()
+    runtime.cancelFirstFrame = null
     this.resolveSeek(role, false)
     runtime.playingFragment = null
     runtime.attachmentAbort?.abort()
@@ -672,9 +695,11 @@ export class MediaEngine {
       return
     }
     const results = await Promise.allSettled(targets.map((role) => this.element(role).play()))
+    if (this.disposed) return
     results.forEach((result, index) => {
       const role = targets[index]
       if (result.status !== 'rejected' || !role) return
+      if (isAbortError(result.reason)) return
       // Autoplay is the usual cause, and it is the user's to fix, not a load failure.
       this.state[role] = {
         ...this.state[role],
@@ -794,6 +819,8 @@ export class MediaEngine {
     for (const role of SOURCE_ROLES) {
       const runtime = this.runtime.get(role)
       if (!runtime) continue
+      runtime.cancelFirstFrame?.()
+      runtime.cancelFirstFrame = null
       this.resolveSeek(role, false)
       runtime.element.playbackRate = 1
       runtime.attachmentAbort?.abort()
@@ -805,4 +832,11 @@ export class MediaEngine {
     this.runtime.clear()
     this.listeners.clear()
   }
+}
+
+function isAbortError(reason: unknown): boolean {
+  if (typeof DOMException !== 'undefined' && reason instanceof DOMException && reason.name === 'AbortError') {
+    return true
+  }
+  return typeof reason === 'object' && reason !== null && (reason as { name?: unknown }).name === 'AbortError'
 }

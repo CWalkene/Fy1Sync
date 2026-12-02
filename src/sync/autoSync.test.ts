@@ -1176,4 +1176,38 @@ describe('AutoSyncController live forward catch-up and anchor role', () => {
     expect(result.plan?.requestedOffset).toBe(0)
     expect(result.appliedRewind).toEqual({ official: 0, commentary: 0 })
   })
+
+  it('releases the run lock immediately on cancel and prevents a stale run from clobbering the next run', async () => {
+    const { promise: firstGate, release: releaseFirst } = deferred()
+    let call = 0
+    const { deps } = makeDeps({
+      sample: async (_windowMs, onOutcome) => {
+        call += 1
+        if (call === 1) {
+          await firstGate
+          return
+        }
+        countdown('official', [119, 118, 117], 0, onOutcome)
+        countdown('commentary', [119, 118, 117], 0, onOutcome)
+      },
+    })
+    const controller = new AutoSyncController(deps)
+
+    const first = controller.run(applied)
+    expect(controller.isRunning).toBe(true)
+
+    controller.cancel(false)
+    expect(controller.isRunning).toBe(false)
+    expect(controller.phase).toBe('idle')
+
+    const second = await controller.run(applied)
+    expect(second.phase).toBe('done')
+    expect(controller.phase).toBe('done')
+
+    releaseFirst()
+    const staleResult = await first
+    expect(staleResult.failure?.kind).toBe('cancelled')
+    expect(controller.phase).toBe('done')
+    expect(controller.result).toBe(second)
+  })
 })

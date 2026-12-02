@@ -164,4 +164,21 @@ describe('frame-matching synchronization lifecycle', () => {
     await pending
     expect(session.flush().appliedRewind.official).toBe(0)
   })
+
+  it('gates scheduled auto-sync ticks while a peer-sync wait hold is active', async () => {
+    vi.useFakeTimers()
+    const h = await harness()
+    session.setAutoSyncInterval(5)
+    session.setAutoSyncEnabled(true)
+
+    const waitPromise = session.beginPeerSyncWait(10)
+    await Promise.resolve()
+    await vi.advanceTimersByTimeAsync(5_500)
+    expect(h.measureFrames).not.toHaveBeenCalled()
+
+    session.cancelPeerSyncWait(true)
+    await expect(waitPromise).resolves.toBe(false)
+    await vi.advanceTimersByTimeAsync(5_500)
+    expect(h.measureFrames).toHaveBeenCalled()
+  })
 })

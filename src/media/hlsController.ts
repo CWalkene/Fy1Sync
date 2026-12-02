@@ -101,7 +101,13 @@ function emptyAttachment(): MediaAttachment {
 }
 
 function loadHls(): Promise<HlsModule> {
-  hlsModulePromise ??= import('hls.js')
+  if (!hlsModulePromise) {
+    const pending = import('hls.js').catch((error) => {
+      if (hlsModulePromise === pending) hlsModulePromise = null
+      throw error
+    })
+    hlsModulePromise = pending
+  }
   return hlsModulePromise
 }
 

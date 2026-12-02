@@ -8,7 +8,7 @@
  * `setState` bridge would not be.
  */
 
-import { createContext, useContext, useSyncExternalStore, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useRef, useSyncExternalStore, type ReactNode } from 'react'
 import { Session, type SessionSnapshot } from './session'
 
 const SessionContext = createContext<Session | null>(null)
@@ -35,9 +35,60 @@ export function useSession(): Session {
 
 export function useSessionSnapshot(): SessionSnapshot {
   const session = useSession()
-  return useSyncExternalStore(
-    (onChange) => session.subscribe(() => onChange()),
-    () => session.snapshot,
-    () => session.snapshot,
+  const subscribe = useCallback(
+    (onChange: () => void) => session.subscribe(() => onChange()),
+    [session],
   )
+  const getSnapshot = useCallback(() => session.snapshot, [session])
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+}
+
+export function useSessionSelector<T>(
+  selector: (snapshot: SessionSnapshot) => T,
+  isEqual: (a: T, b: T) => boolean = Object.is,
+): T {
+  const session = useSession()
+  const selectorRef = useRef(selector)
+  const isEqualRef = useRef(isEqual)
+  selectorRef.current = selector
+  isEqualRef.current = isEqual
+
+  const cacheRef = useRef<{
+    hasValue: boolean
+    snapshot: SessionSnapshot | null
+    selector: ((snapshot: SessionSnapshot) => T) | null
+    value: T
+  }>({
+    hasValue: false,
+    snapshot: null,
+    selector: null,
+    value: undefined as T,
+  })
+
+  const subscribe = useCallback(
+    (onChange: () => void) => session.subscribe(() => onChange()),
+    [session],
+  )
+
+  const getSnapshot = useCallback((): T => {
+    const snapshot = session.snapshot
+    const currentSelector = selectorRef.current
+    const cache = cacheRef.current
+    if (cache.hasValue && cache.snapshot === snapshot && cache.selector === currentSelector) {
+      return cache.value
+    }
+    const nextValue = currentSelector(snapshot)
+    if (cache.hasValue && isEqualRef.current(cache.value, nextValue)) {
+      cache.snapshot = snapshot
+      cache.selector = currentSelector
+      return cache.value
+    }
+    cache.hasValue = true
+    cache.snapshot = snapshot
+    cache.selector = currentSelector
+    cache.value = nextValue
+    return nextValue
+  }, [session])
+
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
 }

@@ -53,6 +53,9 @@ const FINGERPRINT_REQUEST_STATUS = '正在请求共同画面指纹…'
 const TIMELINE_RECHECK_STATUS = '播源时间轴发生跳变，正在重新标定…'
 const FINGERPRINT_WINDOW_WAIT_MS = 2_000
 const FINGERPRINT_WINDOW_POLL_MS = 250
+const RECONNECT_BASE_DELAY_MS = 2_000
+const RECONNECT_MAX_DELAY_MS = 30_000
+const PENDING_PING_TTL_MS = 15_000
 
 export interface PeerSyncApiTransport {
   connect(): Promise<ApiResult<PeerSyncTransportStatus>>
@@ -128,6 +131,17 @@ interface PendingFingerprintRequest {
   timer: ReturnType<typeof setTimeout> | null
 }
 
+interface CachedEncodedWindow {
+  epoch: string
+  maxSeconds: number
+  createdAtPerfMs: number
+  encoded: EncodedPeerWindow
+}
+
+type FingerprintEncodeOutcome =
+  | { ok: true; cached: CachedEncodedWindow }
+  | { ok: false; reason: 'short-window' | 'encode-failed' | 'cancelled' }
+
 export class PeerSyncController {
   private readonly session: Session
   private readonly transport: PeerSyncApiTransport
@@ -163,13 +177,16 @@ export class PeerSyncController {
   private lastPublishedMedia: { mediaTime: number; perfMs: number } | null = null
   private postShiftAnchorTimer: ReturnType<typeof setTimeout> | null = null
   private lastSessionUiKey = ''
-  private encodedWindowCache: { epoch: string; maxSeconds: number; createdAtPerfMs: number; encoded: EncodedPeerWindow } | null = null
+  private encodedWindowCache: CachedEncodedWindow | null = null
+  private inFlightFingerprintEncode: { key: string; promise: Promise<FingerprintEncodeOutcome> } | null = null
   private lastFingerprintAttemptAt = -Infinity
 
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null
   private recheckTimer: ReturnType<typeof setInterval> | null = null
   private clockTimer: ReturnType<typeof setInterval> | null = null
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  private reconnectAttempt = 0
+  private roomOpToken = 0
   private releaseTransport: (() => void) | null = null
   private releaseSession: (() => void) | null = null
   private releaseManualIntervention: (() => void) | null = null
@@ -226,6 +243,7 @@ export class PeerSyncController {
       this.notify()
       return false
     }
+    const opToken = ++this.roomOpToken
     this.nickname = nick
     saveNickname(nick)
     this.error = null
@@ -233,9 +251,9 @@ export class PeerSyncController {
     this.notify()
 
     const connected = await this.ensureConnected()
-    if (!connected) return false
+    if (!connected || this.disposed || opToken !== this.roomOpToken) return false
     const sent = await this.send({ type: 'create_room', nickname: nick })
-    if (!sent) return false
+    if (!sent || this.disposed || opToken !== this.roomOpToken) return false
     return true
   }
 
@@ -253,6 +271,7 @@ export class PeerSyncController {
       this.notify()
       return false
     }
+    const opToken = ++this.roomOpToken
     this.nickname = nick
     saveNickname(nick)
     this.error = null
@@ -260,33 +279,36 @@ export class PeerSyncController {
     this.notify()
 
     const connected = await this.ensureConnected()
-    if (!connected) return false
+    if (!connected || this.disposed || opToken !== this.roomOpToken) return false
     const sent = await this.send({
       type: 'join_room',
       roomCode: code,
       nickname: nick,
       ...(this.roomCode === code && this.reconnectToken ? { reconnectToken: this.reconnectToken } : {}),
     })
-    if (!sent) return false
+    if (!sent || this.disposed || opToken !== this.roomOpToken) return false
     return true
   }
 
   async leaveRoom(): Promise<void> {
+    const opToken = ++this.roomOpToken
     this.leavingRoom = true
     try {
       const wasInRoom = Boolean(this.roomCode && this.connectionState === 'connected')
       if (wasInRoom) {
         await this.send({ type: 'leave_room' })
       }
+      if (opToken !== this.roomOpToken) return
       this.resetLocalRoomState()
       this.statusText = null
       this.error = null
       this.transportActive = false
       await this.transport.disconnect()
+      if (opToken !== this.roomOpToken) return
       this.connectionState = 'disconnected'
       this.notify()
     } finally {
-      this.leavingRoom = false
+      if (opToken === this.roomOpToken) this.leavingRoom = false
     }
   }
 
@@ -461,6 +483,7 @@ export class PeerSyncController {
     if (this.disposed) return
     const shouldDisconnect = this.transportActive || this.connectionState !== 'disconnected' || this.roomCode !== null
     this.disposed = true
+    ++this.roomOpToken
     this.transportActive = false
     this.clockBurstInFlight = false
     this.resetLocalRoomState()
@@ -500,6 +523,7 @@ export class PeerSyncController {
     this.lastRemoteMark = null
     this.pendingAnchorPublish = false
     this.encodedWindowCache = null
+    this.inFlightFingerprintEncode = null
   }
 
   private get isHost(): boolean {
@@ -551,14 +575,24 @@ export class PeerSyncController {
     return true
   }
 
+  private prunePendingPings(nowPerfMs: number): void {
+    for (const [seq, sentAt] of this.pendingPings) {
+      if (nowPerfMs - sentAt > PENDING_PING_TTL_MS) {
+        this.pendingPings.delete(seq)
+      }
+    }
+  }
+
   private async runClockCalibrationBurst(): Promise<void> {
     if (this.clockBurstInFlight) return
     this.clockBurstInFlight = true
     try {
       for (let i = 0; i < 5; i++) {
         if (this.disposed || this.connectionState !== 'connected') return
+        const now = this.perfNow()
+        this.prunePendingPings(now)
         const seq = ++this.pingSeq
-        this.pendingPings.set(seq, this.perfNow())
+        this.pendingPings.set(seq, now)
         await this.transport.send({ type: 'clock_ping', seq })
         if (i < 4) await new Promise(resolve => setTimeout(resolve, 80))
       }
@@ -616,6 +650,7 @@ export class PeerSyncController {
         return
       }
       case 'room_joined': {
+        this.clearReconnect()
         if (this.roomCode && (this.roomCode !== msg.roomCode || this.memberId !== msg.memberId)) {
           this.resetLocalRoomState()
         }
@@ -730,6 +765,7 @@ export class PeerSyncController {
       this.lastLocalMark = null
       this.lastRemoteMark = null
       this.encodedWindowCache = null
+      this.inFlightFingerprintEncode = null
       shouldPublish = true
       if (this.mapping && this.mapping.mediaTimelineEpoch !== epoch && (reading || sourceChangedWithoutReading)) {
         const sameSource = reading && previous && reading.role === previous.reading.role
@@ -893,32 +929,17 @@ export class PeerSyncController {
     let cached = this.encodedWindowCache
     if (!cached || cached.epoch !== epoch || cached.maxSeconds !== clampedSeconds
       || nowPerf - cached.createdAtPerfMs > FINGERPRINT_CACHE_TTL_MS) {
-      try {
-        const deadline = performance.now() + FINGERPRINT_WINDOW_WAIT_MS
-        let frames = await this.session.exportPeerFingerprints(clampedSeconds, FINGERPRINT_WINDOW_WAIT_MS)
-        while (frames.length < 8 && isCurrent() && this.session.isPeerFingerprintCaptureActive()) {
-          const remaining = deadline - performance.now()
-          if (remaining <= 0) break
-          await new Promise(resolve => setTimeout(resolve, Math.min(remaining, FINGERPRINT_WINDOW_POLL_MS)))
-          if (!isCurrent() || !this.session.isPeerFingerprintCaptureActive()) break
-          const exportBudget = deadline - performance.now()
-          if (exportBudget <= 0) break
-          frames = await this.session.exportPeerFingerprints(clampedSeconds, exportBudget)
+      const outcome = await this.encodeFingerprintWindow(roomCode, memberId, epoch, clampedSeconds)
+      if (!isCurrent()) return
+      if (!outcome.ok) {
+        if (outcome.reason !== 'cancelled') {
+          await this.transport.send({ ...response, ok: false, reason: outcome.reason })
         }
-        if (!isCurrent()) return
-        if (frames.length < 8) {
-          await this.transport.send({ ...response, ok: false, reason: 'short-window' })
-          return
-        }
-        const encoded = await encodePeerWindow(frames)
-        if (!isCurrent()) return
-        cached = { epoch, maxSeconds: clampedSeconds, createdAtPerfMs: this.perfNow(), encoded }
-        this.encodedWindowCache = cached
-      } catch {
-        if (isCurrent()) await this.transport.send({ ...response, ok: false, reason: 'encode-failed' })
         return
       }
+      cached = outcome.cached
     }
+    if (!isCurrent()) return
     await this.transport.send({
       ...response,
       ok: true,
@@ -927,6 +948,66 @@ export class PeerSyncController {
       payloadBase64: cached.encoded.payloadBase64,
       frameCount: cached.encoded.frameCount,
     })
+  }
+
+  private encodeFingerprintWindow(
+    roomCode: string,
+    memberId: string,
+    epoch: string,
+    clampedSeconds: number,
+  ): Promise<FingerprintEncodeOutcome> {
+    const key = `${roomCode}:${memberId}:${epoch}:${clampedSeconds}`
+    if (this.inFlightFingerprintEncode?.key === key) {
+      return this.inFlightFingerprintEncode.promise
+    }
+    const isLocalCurrent = (): boolean =>
+      !this.disposed && !this.leavingRoom && this.connectionState === 'connected'
+      && this.roomCode === roomCode && this.memberId === memberId
+      && this.session.peerPlaybackReading()?.mediaTimelineEpoch === epoch
+
+    const promise = (async (): Promise<FingerprintEncodeOutcome> => {
+      try {
+        const startedPerf = this.perfNow()
+        let waitedMs = 0
+        const remainingWait = (): number => {
+          const elapsed = Math.max(this.perfNow() - startedPerf, waitedMs)
+          return FINGERPRINT_WINDOW_WAIT_MS - elapsed
+        }
+        let frames = await this.session.exportPeerFingerprints(clampedSeconds, FINGERPRINT_WINDOW_WAIT_MS)
+        while (frames.length < 8 && isLocalCurrent() && this.session.isPeerFingerprintCaptureActive()) {
+          const remaining = remainingWait()
+          if (remaining <= 0) break
+          const waitMs = Math.min(remaining, FINGERPRINT_WINDOW_POLL_MS)
+          await new Promise(resolve => setTimeout(resolve, waitMs))
+          waitedMs += waitMs
+          if (!isLocalCurrent() || !this.session.isPeerFingerprintCaptureActive()) break
+          const exportBudget = remainingWait()
+          if (exportBudget <= 0) break
+          frames = await this.session.exportPeerFingerprints(clampedSeconds, exportBudget)
+        }
+        if (!isLocalCurrent()) return { ok: false, reason: 'cancelled' }
+        if (frames.length < 8) return { ok: false, reason: 'short-window' }
+        const encoded = await encodePeerWindow(frames)
+        if (!isLocalCurrent()) return { ok: false, reason: 'cancelled' }
+        const cached: CachedEncodedWindow = {
+          epoch,
+          maxSeconds: clampedSeconds,
+          createdAtPerfMs: this.perfNow(),
+          encoded,
+        }
+        this.encodedWindowCache = cached
+        return { ok: true, cached }
+      } catch {
+        return isLocalCurrent() ? { ok: false, reason: 'encode-failed' } : { ok: false, reason: 'cancelled' }
+      }
+    })()
+
+    const entry = { key, promise }
+    this.inFlightFingerprintEncode = entry
+    void promise.finally(() => {
+      if (this.inFlightFingerprintEncode === entry) this.inFlightFingerprintEncode = null
+    })
+    return promise
   }
 
   private getFingerprintContext(pending: PendingFingerprintRequest) {
@@ -1239,7 +1320,18 @@ export class PeerSyncController {
       if (transient || elapsed >= HEARTBEAT_INTERVAL_MS - 100) {
         void this.publishAnchorNow()
       } else {
-        this.notify()
+        const remoteMarkExpired = this.lastRemoteMark !== null
+          && this.perfNow() - this.lastRemoteMark.receivedPerfMs > MANUAL_MARK_WINDOW_MS
+        const peerDrifting = this.members.some(member =>
+          member.memberId !== this.memberId && member.connected && member.anchor
+          && (!member.anchor.playing || Math.abs(member.anchor.rate - 1) > 0.005),
+        )
+        if (remoteMarkExpired) {
+          this.lastRemoteMark = null
+          this.notify()
+        } else if (peerDrifting) {
+          this.notify()
+        }
       }
     }, FAST_HEARTBEAT_INTERVAL_MS)
     this.recheckTimer = setInterval(() => {
@@ -1249,8 +1341,10 @@ export class PeerSyncController {
     }, RECHECK_INTERVAL_MS)
     this.clockTimer = setInterval(() => {
       if (this.connectionState === 'connected') {
+        const now = this.perfNow()
+        this.prunePendingPings(now)
         const seq = ++this.pingSeq
-        this.pendingPings.set(seq, this.perfNow())
+        this.pendingPings.set(seq, now)
         void this.transport.send({ type: 'clock_ping', seq })
       }
     }, CLOCK_RECALIBRATE_INTERVAL_MS)
@@ -1281,6 +1375,8 @@ export class PeerSyncController {
     const code = this.roomCode
     const token = this.reconnectToken
     const nick = this.nickname
+    const delayMs = Math.min(RECONNECT_MAX_DELAY_MS, RECONNECT_BASE_DELAY_MS * (2 ** this.reconnectAttempt))
+    this.reconnectAttempt += 1
     this.statusText = '连接中断，正在尝试重连…'
     this.reconnectTimer = setTimeout(async () => {
       this.reconnectTimer = null
@@ -1292,11 +1388,12 @@ export class PeerSyncController {
       }
       if (this.leavingRoom || this.roomCode !== code || this.reconnectToken !== token) return
       await this.send({ type: 'join_room', roomCode: code, nickname: nick, reconnectToken: token })
-    }, 3_000)
+    }, delayMs)
   }
 
   private clearReconnect(): void {
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null }
+    this.reconnectAttempt = 0
   }
 
   private clearPendingRequests(): void {

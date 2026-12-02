@@ -74,8 +74,11 @@ export class FrameHashSampler {
   private active = false
   private disposed = false
   private error = ''
+  private fatalError = false
+  private lastConfigKey = ''
 
   constructor(private readonly options: SamplerOptions) {
+    this.lastConfigKey = JSON.stringify(options.config())
     this.worker = new Worker(new URL('./frameHash.worker.ts', import.meta.url), { type: 'module', name: 'frame-matching' })
     this.worker.onmessage = (event: MessageEvent<HashResponse>) => {
       if (this.disposed) return
@@ -84,6 +87,8 @@ export class FrameHashSampler {
         if (this.inFlight[result.role] === result.id) this.inFlight[result.role] = null
       } else if (result.type === 'error') {
         this.error = result.message
+        this.inFlight.official = null
+        this.inFlight.commentary = null
         this.options.onStatus(result.message)
         for (const resolve of this.pending.values()) resolve(null)
         this.pending.clear()
@@ -96,7 +101,10 @@ export class FrameHashSampler {
       }
     }
     this.worker.onerror = () => {
+      this.fatalError = true
       this.error = '画面匹配失败，请重新载入后重试'
+      this.inFlight.official = null
+      this.inFlight.commentary = null
       for (const resolve of this.pending.values()) resolve(null)
       this.pending.clear()
       this.options.onStatus(this.error)
@@ -110,12 +118,14 @@ export class FrameHashSampler {
         const presented = timing ? wall + timing.expectedDisplayTime - timing.callbackTime : wall
         const observation = this.observe(role, media, presented)
         this.anchors[role] = observation
-        // Solo capture only needs the history cadence. A backward seek must resume at the new PTS.
-        const interval = this.active ? 0 : allowed.length === 1 ? 0.19 : 1 / 15
+        // Idle capture tracks the ~5fps history cadence; active measurement samples at ~15fps.
+        const interval = this.active ? 1 / 15 : 0.19
         if (media < this.lastCapture[role] - 0.05) this.lastCapture[role] = -Infinity
         if (media - this.lastCapture[role] < interval || this.inFlight[role] !== null || this.grabbers[role].busy) return
         this.lastCapture[role] = media
-        const { regions, masks } = options.config()
+        const config = options.config()
+        this.lastConfigKey = JSON.stringify(config)
+        const { regions, masks } = config
         const roi = regions[role] ?? FULL_FRAME_ROI
         const historyVersion = this.historyVersion[role]
         void this.grabbers[role].grabScaledAsync(video, roi, 128, media).then(result => {
@@ -124,21 +134,45 @@ export class FrameHashSampler {
           if (latest.shortEpoch !== observation.shortEpoch || this.historyVersion[role] !== historyVersion) return
           const id = ++this.id
           this.inFlight[role] = id
-          this.post({ type: 'frame', id, role, pts: media, wall: presented, epoch: observation.shortEpoch,
+          if (!this.post({ type: 'frame', id, role, pts: media, wall: presented, epoch: observation.shortEpoch,
             width: result.frame.width, height: result.frame.height, pixels: result.frame.pixels, masks },
-          [result.frame.pixels.buffer as ArrayBuffer])
+          [result.frame.pixels.buffer as ArrayBuffer])) {
+            if (this.inFlight[role] === id) this.inFlight[role] = null
+          }
         })
       }))
     }
     this.options.onStatus('正在寻找共同画面')
   }
 
-  private post(message: HashRequest, transfer: Transferable[] = []): void { this.worker?.postMessage(message, transfer) }
+  private post(message: HashRequest, transfer: Transferable[] = []): boolean {
+    if (!this.worker || this.disposed) return false
+    try {
+      this.worker.postMessage(message, transfer)
+      return true
+    } catch {
+      if (message.type === 'frame' && this.inFlight[message.role] === message.id) {
+        this.inFlight[message.role] = null
+      }
+      return false
+    }
+  }
+
+  private syncConfigError(): void {
+    if (!this.error || this.fatalError) return
+    const key = JSON.stringify(this.options.config())
+    if (key !== this.lastConfigKey) {
+      this.lastConfigKey = key
+      this.error = ''
+    }
+  }
+
   resetRole(role: SourceRole): void {
     delete this.observations[role]
     delete this.anchors[role]
     this.lastCapture[role] = -Infinity
     this.inFlight[role] = null
+    if (!this.fatalError && this.error) this.error = ''
     this.historyVersion[role]++
     this.grabbers[role].cancel()
     this.post({ type: 'reset', role })
@@ -171,6 +205,7 @@ export class FrameHashSampler {
   }
 
   private canCapture(role: SourceRole): boolean {
+    this.syncConfigError()
     const video = this.options.video(role)
     return !this.disposed && !this.error && !this.options.paused?.(role, this.active)
       && !video.paused && !video.seeking && !video.ended && video.readyState >= (this.active ? 3 : 2)
@@ -207,9 +242,7 @@ export class FrameHashSampler {
         resolve(value)
       }
       this.pending.set(id, response => finish(response && guard(response) ? response : null))
-      try {
-        this.post(build(id))
-      } catch {
+      if (!this.post(build(id))) {
         finish(null)
       }
     })
@@ -262,6 +295,7 @@ export class FrameHashSampler {
   }
 
   async measure(request: FrameMeasureRequest): Promise<FrameMeasurement> {
+    this.syncConfigError()
     this.active = true
     const started = performance.now()
     const epochs = SOURCE_ROLES.map(role => this.captureEpochs(role).shortEpoch)

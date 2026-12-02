@@ -154,8 +154,8 @@ const DEFAULTS = {
 export class AutoSyncController {
   private phaseValue: AutoSyncPhase = 'idle'
   private runToken = 0
+  private activeToken: number | null = null
   private aborted = false
-  private running = false
   private schedulerTimer: ReturnType<typeof setInterval> | null = null
   /** Auto-apply must be re-authorized after any manual input. */
   private authorized = true
@@ -179,7 +179,7 @@ export class AutoSyncController {
   }
 
   get isRunning(): boolean {
-    return this.running
+    return this.activeToken !== null
   }
 
   get autoApplyAuthorized(): boolean {
@@ -211,14 +211,18 @@ export class AutoSyncController {
    * overwrite that choice.
    */
   cancel(revokeAuthorization = true): void {
+    const wasRunning = this.activeToken !== null
+    const capture = this.captureRateProgress
+    this.captureRateProgress = null
     try {
-      this.captureRateProgress?.()
+      capture?.()
     } finally {
       this.aborted = true
       this.runToken += 1
+      this.activeToken = null
       if (revokeAuthorization) this.authorized = false
       this.restorePlaybackRates()
-      if (this.running) this.setPhase('idle')
+      if (wasRunning) this.setPhase('idle')
     }
   }
 
@@ -240,15 +244,22 @@ export class AutoSyncController {
     if (this.schedulerTimer !== null && applied) this.startScheduler(applied)
   }
 
-  /** Default-off scheduler; the caller starts it from the settings toggle. */
-  startScheduler(applied: () => AppliedRewind): void {
+  /** Run a caller-supplied tick on the scheduler interval when idle and authorized. */
+  startSchedulerTick(onTick: () => void | Promise<unknown>): void {
     this.stopScheduler()
     const intervalMs =
       (this.options.schedulerIntervalSeconds ?? DEFAULTS.schedulerIntervalSeconds) * 1000
     this.schedulerTimer = setInterval(() => {
-      if (this.running || !this.authorized) return
-      void this.run(applied(), 'silent')
+      if (this.activeToken !== null || !this.authorized) return
+      void onTick()
     }, intervalMs)
+  }
+
+  /** Default-off scheduler; the caller starts it from the settings toggle. */
+  startScheduler(applied: () => AppliedRewind): void {
+    this.startSchedulerTick(() => {
+      void this.run(applied(), 'silent')
+    })
   }
 
   stopScheduler(): void {
@@ -277,7 +288,7 @@ export class AutoSyncController {
     runOptions: AutoSyncRunOptions = {},
   ): Promise<AutoSyncRunResult> {
     const startedAt = this.now()
-    if (this.running) {
+    if (this.activeToken !== null) {
       // A refused caller owns no run state and must not unlock the active run.
       return {
         phase: 'failed', dryRun, estimate: null, plan: null, applied: false,
@@ -293,9 +304,9 @@ export class AutoSyncController {
       })
     }
 
-    this.running = true
     this.aborted = false
     const token = ++this.runToken
+    this.activeToken = token
     const jumps: Record<SourceRole, ClockJumpEvent[]> = { official: [], commentary: [] }
     const samples: Record<SourceRole, number> = { official: 0, commentary: 0 }
     let estimateValue: OffsetEstimate | undefined
@@ -303,12 +314,17 @@ export class AutoSyncController {
     let appliedValue: AppliedRewind | undefined
     let applicationStarted = false
 
+    const failRun = (
+      failure: AutoSyncFailure,
+      extra?: Parameters<AutoSyncController['fail']>[3],
+    ): AutoSyncRunResult => this.fail(startedAt, dryRun, failure, extra, token)
+
     try {
       if (this.deps.canStart && !this.deps.canStart()) {
-        return this.fail(startedAt, dryRun, { kind: 'not-ready', message: '请等待两路播放和缓冲就绪' })
+        return failRun({ kind: 'not-ready', message: '请等待两路播放和缓冲就绪' })
       }
       if (this.deps.hasProfile && !this.deps.hasProfile()) {
-        return this.fail(startedAt, dryRun, {
+        return failRun({
           kind: 'not-ready',
           message: '倒计时识别尚未就绪，请等待识别完成后重试',
         })
@@ -318,7 +334,7 @@ export class AutoSyncController {
       for (const role of SOURCE_ROLES) {
         const snapshot = this.deps.snapshot(role)
         if (!snapshot?.ready) {
-          return this.fail(startedAt, dryRun, {
+          return failRun({
             kind: 'not-ready',
             message: role === 'official' ? '画面尚未就绪' : '解说尚未就绪',
           })
@@ -333,25 +349,20 @@ export class AutoSyncController {
         appliedOffsetSeconds: offsetFromRewind(applied),
       })
       if (this.stale(token)) {
-        return this.fail(startedAt, dryRun, { kind: 'cancelled', message: '已取消自动对齐' }, {
-          samples,
-          jumps,
-        })
+        return this.cancelledResult(startedAt, dryRun, { samples, jumps })
       }
 
-      if (evidence.frameFailure) return this.fail(startedAt, dryRun,
+      if (evidence.frameFailure) return failRun(
         { kind: 'frame-match', message: evidence.frameFailure }, { samples, jumps })
       if (samples.official === 0 || samples.commentary === 0) {
-        return this.fail(
-          startedAt,
-          dryRun,
+        return failRun(
           { kind: 'no-samples', message: '识别窗口内没有取到画面' },
           { samples, jumps },
         )
       }
 
       if (evidence.interrupted) {
-        return this.fail(startedAt, dryRun, {
+        return failRun({
           kind: 'not-ready', message: '识别期间播放发生暂停，缓冲或跳转，请稳定播放后重试',
         }, { samples, jumps })
       }
@@ -362,9 +373,7 @@ export class AutoSyncController {
         appliedOffsetSeconds: offsetFromRewind(applied),
       })
       if (estimate.status === 'rejected') {
-        return this.fail(
-          startedAt,
-          dryRun,
+        return failRun(
           {
             kind: 'rejected',
             reason: estimate.reason,
@@ -374,7 +383,7 @@ export class AutoSyncController {
         )
       }
       if (!evidence.readingsFresh || (evidence.endedEarly && !evidence.ready)) {
-        return this.fail(startedAt, dryRun, {
+        return failRun({
           kind: 'not-ready', message: '请等倒计时连续走动几秒后重试',
         }, { samples, jumps })
       }
@@ -403,7 +412,7 @@ export class AutoSyncController {
           jumps: countJumps(jumps),
           startedAt,
           finishedAt: this.now(),
-        })
+        }, token)
       }
 
       this.setPhase('applying')
@@ -423,12 +432,12 @@ export class AutoSyncController {
       if (!aligned && !needsSeek) {
         const nudge = await this.applyRateNudge(residual, snapshots, applied, token, publishRewind, runOptions.anchorRole)
         if (this.stale(token)) {
-          return this.fail(startedAt, dryRun, { kind: 'cancelled', message: '已取消自动对齐' }, {
+          return this.cancelledResult(startedAt, dryRun, {
             samples, jumps, estimate, plan, applied: true, appliedRewind: appliedValue,
           })
         }
         if (nudge.kind === 'failed') {
-          return this.fail(startedAt, dryRun, {
+          return failRun({
             kind: 'verify-failed',
             message: '未能对齐，请等播放恢复后重试',
             divergence: Math.abs(nudge.error),
@@ -473,7 +482,7 @@ export class AutoSyncController {
         }
         const confirmed = await this.seek(seek.role, currentSeek.to, mode, runOptions.holdPair)
         if (this.stale(token)) {
-          return this.fail(startedAt, dryRun, { kind: 'cancelled', message: '已取消自动对齐' }, {
+          return this.cancelledResult(startedAt, dryRun, {
             samples, jumps, estimate, plan, applied: true, appliedRewind: appliedValue,
           })
         }
@@ -499,9 +508,7 @@ export class AutoSyncController {
         const movedLive = beforeSeek[seek.role]?.timebase.kind === 'live' && this.deps.playbackState
           && from !== undefined && to !== undefined && Math.abs(to - from) > 0.05
         if (!confirmed && !movedLive) {
-          return this.fail(
-            startedAt,
-            dryRun,
+          return failRun(
             {
               kind: 'seek-failed',
               message: seek.role === 'official' ? '画面未能跳转' : '解说未能跳转',
@@ -533,7 +540,7 @@ export class AutoSyncController {
           plan.effectiveOffset = offsetFromRewind(appliedValue)
           plan.requestedOffset = plan.effectiveOffset
         }
-        return this.fail(startedAt, dryRun, {
+        return failRun({
           kind: plan.limitReason === 'buffer-limit' ? 'buffer-limit' : 'not-ready',
           message: plan.limitReason === 'buffer-limit' ? bufferMessage : '片源未就绪，未完全调整',
         }, { samples, jumps, estimate, plan, applied: true, appliedRewind: appliedValue })
@@ -541,9 +548,15 @@ export class AutoSyncController {
 
       this.setPhase('verifying')
       const verification = await this.verifyAndCorrect(token, appliedValue, publishRewind, samples, jumps, mode, runOptions)
+      if (this.stale(token)) {
+        return this.cancelledResult(startedAt, dryRun, {
+          samples, jumps, estimate, plan, applied: true, appliedRewind: appliedValue,
+          ...(verification.divergence !== null ? { divergence: verification.divergence } : {}),
+        })
+      }
       const divergence = verification.divergence
       if (verification.failure) {
-        return this.fail(startedAt, dryRun, verification.failure, {
+        return failRun(verification.failure, {
           samples, jumps, estimate, plan, applied: true, appliedRewind: appliedValue,
           ...(divergence !== null ? { divergence } : {}),
         })
@@ -562,11 +575,14 @@ export class AutoSyncController {
         jumps: countJumps(jumps),
         startedAt,
         finishedAt: this.now(),
-      })
+      }, token)
     } catch (error) {
-      return this.fail(
-        startedAt,
-        dryRun,
+      if (this.stale(token)) {
+        return this.cancelledResult(startedAt, dryRun, {
+          samples, jumps, estimate: estimateValue, plan: planValue, applied: applicationStarted, appliedRewind: appliedValue,
+        })
+      }
+      return failRun(
         {
           kind: 'seek-failed',
           message: error instanceof Error ? error.message : String(error),
@@ -574,8 +590,10 @@ export class AutoSyncController {
         { samples, jumps, estimate: estimateValue, plan: planValue, applied: applicationStarted, appliedRewind: appliedValue },
       )
     } finally {
-      this.restorePlaybackRates()
-      this.running = false
+      if (this.activeToken === token) {
+        this.restorePlaybackRates()
+        this.activeToken = null
+      }
     }
   }
 
@@ -751,6 +769,7 @@ export class AutoSyncController {
     const tolerance = this.options.maxDivergenceSeconds ?? DEFAULTS.maxDivergenceSeconds
     const passes = Math.max(0, Math.min(3, this.options.maxCorrectionPasses ?? DEFAULTS.maxCorrectionPasses))
     for (let pass = 0; pass <= passes; pass++) {
+      if (this.stale(token)) return { divergence, failure: cancelled() }
       this.setPhase('verifying')
       const beforeSettle = this.collectSnapshots()
       const stable = await this.settlePlayback(token)
@@ -1031,8 +1050,10 @@ export class AutoSyncController {
       try {
         if (!this.stale(token)) capture()
       } finally {
-        this.captureRateProgress = null
-        this.restorePlaybackRates()
+        if (this.activeToken === token) {
+          this.captureRateProgress = null
+          this.restorePlaybackRates()
+        }
       }
     }
   }
@@ -1055,7 +1076,7 @@ export class AutoSyncController {
     return this.aborted || token !== this.runToken
   }
 
-  private fail(
+  private buildResult(
     startedAt: number,
     dryRun: boolean,
     failure: AutoSyncFailure,
@@ -1069,7 +1090,7 @@ export class AutoSyncController {
       divergence?: number
     } = {},
   ): AutoSyncRunResult {
-    return this.finish({
+    return {
       phase: 'failed',
       dryRun,
       estimate: extra.estimate ?? null,
@@ -1082,13 +1103,48 @@ export class AutoSyncController {
       jumps: extra.jumps ? countJumps(extra.jumps) : { official: 0, commentary: 0 },
       startedAt,
       finishedAt: this.now(),
-    })
+    }
   }
 
-  private finish(result: AutoSyncRunResult): AutoSyncRunResult {
+  private cancelledResult(
+    startedAt: number,
+    dryRun: boolean,
+    extra: {
+      samples?: Record<SourceRole, number>
+      jumps?: Record<SourceRole, ClockJumpEvent[]>
+      estimate?: OffsetEstimate
+      plan?: OffsetPlan
+      applied?: boolean
+      appliedRewind?: AppliedRewind
+      divergence?: number
+    } = {},
+  ): AutoSyncRunResult {
+    return this.buildResult(startedAt, dryRun, { kind: 'cancelled', message: '已取消自动对齐' }, extra)
+  }
+
+  private fail(
+    startedAt: number,
+    dryRun: boolean,
+    failure: AutoSyncFailure,
+    extra: {
+      samples?: Record<SourceRole, number>
+      jumps?: Record<SourceRole, ClockJumpEvent[]>
+      estimate?: OffsetEstimate
+      plan?: OffsetPlan
+      applied?: boolean
+      appliedRewind?: AppliedRewind
+      divergence?: number
+    } = {},
+    token?: number,
+  ): AutoSyncRunResult {
+    return this.finish(this.buildResult(startedAt, dryRun, failure, extra), token)
+  }
+
+  private finish(result: AutoSyncRunResult, token?: number): AutoSyncRunResult {
+    if (token !== undefined && this.stale(token)) return result
     this.lastResult = result
     this.setPhase(result.phase)
-    this.running = false
+    if (token === undefined || this.activeToken === token) this.activeToken = null
     return result
   }
 }

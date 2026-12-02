@@ -18,10 +18,16 @@ let cameraModule: Promise<(frames: Uint8Array, width: number, height: number, ro
 
 /** Camera workers load the matching RGBA detector and WASM from the same frontend bundle. */
 export function loadCameraTighten(): Promise<(frames: Uint8Array, width: number, height: number, rough: string) => string> {
-  cameraModule ??= (async () => {
-    const module = await import('./pkg/stream_syncer_wasm.js')
-    await module.default({ module_or_path: wasmUrl })
-    return module.tighten_camera
-  })()
+  if (!cameraModule) {
+    const pending = (async () => {
+      const module = await import('./pkg/stream_syncer_wasm.js')
+      await module.default({ module_or_path: wasmUrl })
+      return module.tighten_camera
+    })().catch((error) => {
+      if (cameraModule === pending) cameraModule = null
+      throw error
+    })
+    cameraModule = pending
+  }
   return cameraModule
 }
